@@ -537,7 +537,16 @@ render_codex() {
 			  else "\(.balance) left" end' <<<"$body")"
 	fi
 	rc=$(jq -r '.rate_limit_reset_credits.available_count // empty' <<<"$body")
-	[ -n "$rc" ] && [ "$rc" != 0 ] && field "Resets" "$rc unused limit-reset credit(s)"
+	[ -n "$rc" ] && [ "$rc" != 0 ] || return 0
+	local ok exp
+	ok=$(jq -r '.rate_limit_reset_credits.applicable_available_count // empty' <<<"$body")
+	field "Resets" "$rc banked${ok:+ ($ok usable now)}"
+	# each banked reset carries its own expiry; list them soonest first
+	http_get "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits" \
+		"Authorization: Bearer $tok" "chatgpt-account-id: $acct" "Accept: application/json"
+	[ "$HTTP_CODE" = 200 ] || return 0
+	jq -r '[.credits[]? | select(.status == "available") | .expires_at // empty] | sort[]' <<<"$BODY" |
+	while IFS= read -r exp; do field "" "expires $(iso "$exp")"; done
 }
 
 render_agy() {
