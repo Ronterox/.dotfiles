@@ -1,0 +1,1837 @@
+#!/usr/bin/env bun
+/**
+ * gemini.ts — ask Gemini from the terminal using your Firefox Google session.
+ *
+ *   gemini.ts "Explain quicksort in two sentences"
+ *   echo "summarize: ..." | gemini.ts -
+ *   gemini.ts --list                     # recent chats: id + title
+ *   gemini.ts --search rust              # filter chats by title
+ *   gemini.ts --session c119b56d "and why?"   # ask inside an existing chat
+ *   gemini.ts --last "continue that"     # most recent chat
+ *   gemini.ts --new "fresh question"     # force a clean chat (default)
+ *   gemini.ts --json "What is 2+2?"
+ *   gemini.ts --login / --reseed         # session maintenance
+ *
+ * Dependencies come from Bun's package cache (same as bunx); nothing is
+ * installed globally and nothing is written next to this script. If Bun's
+ * auto-install is disabled, run once as:
+ *
+ *   bunx --package playwright -- bun gemini.ts "question"
+ *
+ * Fresh answers stream to stdout as they arrive. Completion is detected from
+ * Gemini's own "Stop response" button (rAF-driven), so the only delay is the
+ * model's.
+ *
+ * Add --server-timeout SEC to keep one headless browser alive between calls
+ * (this is on by default, 300s). The first call starts it, later calls reuse
+ * it, and it exits after SEC seconds with no request or streamed output.
+ * Use --no-server to always start a fresh browser.
+ */
+
+import { Database } from "bun:sqlite";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, chmodSync, rmSync, openSync, writeSync, closeSync, statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+
+const HOME = homedir();
+const CACHE_DIR = join(process.env.XDG_CACHE_HOME || join(HOME, ".cache"), "gemini-cli");
+const DEFAULT_PROFILE = join(CACHE_DIR, "firefox");
+const MCP_PROFILE = join(HOME, ".cache", "playwright-mcp-firefox-gemini");
+const BROWSER_CACHE = join(HOME, ".cache", "ms-playwright");
+const ORIGIN = "https://gemini.google.com";
+const NEW_CHAT_URL = `${ORIGIN}/app`;
+
+const STABLE_MS = 300; // fallback only: used when Gemini never showed a Stop button
+const ANSWER_TIMEOUT_MS = 180_000;
+const DEFAULT_SERVER_TIMEOUT_MS = 300_000;
+
+type Session = { id: string; title: string; url: string };
+type ColorMode = "auto" | "always" | "never";
+
+type Options = {
+  question: string;
+  json: boolean;
+  headed: boolean;
+  verbose: boolean;
+  login: boolean;
+  reseed: boolean;
+  profile: string;
+  executable?: string;
+  timeoutMs: number;
+  list: boolean;
+  search?: string;
+  session?: string;
+  last: boolean;
+  fresh: boolean;
+  transcript: boolean;
+  stream: boolean;
+  color: ColorMode;
+  serverTimeoutMs: number;
+  serverTimeoutExplicit: boolean;
+  serve: boolean;
+  noServer: boolean;
+  stopServer: boolean;
+  clearCache: boolean;
+  status: boolean;
+  logSink?: (msg: string) => void;
+};
+
+/* ------------------------------------------------------------------ *
+ * Colour, in the spirit of rustc: bold red errors, bold yellow
+ * warnings, cyan notes, dimmed progress.  Enabled on a TTY (or with
+ * --color always) unless NO_COLOR is set, and never when piping.
+ * ------------------------------------------------------------------ */
+
+let COLOR_OUT = false;
+let COLOR_ERR = false;
+
+function initColor(mode: ColorMode): void {
+  if (process.env.NO_COLOR) {
+    COLOR_OUT = COLOR_ERR = false;
+    return;
+  }
+  if (mode === "never") {
+    COLOR_OUT = COLOR_ERR = false;
+    return;
+  }
+  if (mode === "always") {
+    COLOR_OUT = COLOR_ERR = true;
+    return;
+  }
+  COLOR_OUT = !!process.stdout.isTTY;
+  COLOR_ERR = !!process.stderr.isTTY;
+}
+
+const paint = (on: boolean, code: string, s: string) => (on ? `\u001b[${code}m${s}\u001b[0m` : s);
+const dim = (s: string) => paint(COLOR_ERR, "2", s);
+const errLabel = (s: string) => paint(COLOR_ERR, "1;31", s);
+const warnLabel = (s: string) => paint(COLOR_ERR, "1;33", s);
+const noteLabel = (s: string) => paint(COLOR_ERR, "1;36", s);
+const outDim = (s: string) => paint(COLOR_OUT, "2", s);
+const outBold = (s: string) => paint(COLOR_OUT, "1", s);
+
+function errorMessage(msg: string): string {
+  return `${errLabel("error")}: ${msg}`;
+}
+function warnMessage(msg: string): string {
+  return `${warnLabel("warning")}: ${msg}`;
+}
+function noteMessage(msg: string): string {
+  return `${noteLabel("note")}: ${msg}`;
+}
+
+function usage(code = 0): never {
+  console.log(`gemini.ts — ask Gemini from the terminal
+
+Usage:
+  gemini.ts [options] "your question"
+  echo "your question" | gemini.ts [options] -
+
+Conversations:
+  -l, --list          List recent chats (id<TAB>title) and exit
+  -s, --search TEXT   List recent chats whose title matches TEXT and exit
+      --session REF   Ask inside an existing chat (id, URL, or title substring)
+      --last          Ask inside the most recent chat
+      --new           Start a clean chat (default when no --session/--last)
+      --transcript    Print the whole conversation so far (with --session/--last,
+                      defaults to the most recent chat) and exit
+
+Output:
+  -j, --json          Print one JSON object (answer, url, timings...)
+      --no-stream     Do not print words while they arrive
+      --stream        With --json, stream words to stderr
+      --color WHEN    Colour diagnostics: auto (default), always, never
+
+Background browser:
+      --server-timeout SEC
+                      Keep one headless browser alive; exit after SEC idle
+                      seconds (default ${DEFAULT_SERVER_TIMEOUT_MS / 1000})
+      --no-server     Ignore any background browser and start a fresh one
+      --stop-server   Stop the background browser for this profile and exit
+      --clear-cache   Delete the cached chat list used for title lookups
+      --status        Show background-browser and cache status, then exit
+
+Other:
+      --headed        Show the browser window
+      --login         Open a headed browser, sign in, save the session, exit
+      --reseed        Re-copy cookies/key DB from Firefox or the MCP profile
+  -p, --profile DIR   Profile directory (default: ${DEFAULT_PROFILE})
+  -e, --executable P  Firefox executable (default: newest ~/.cache/ms-playwright/firefox-*)
+  -t, --timeout SEC   Answer timeout in seconds (default: 180)
+  -v, --verbose       Progress + timings on stderr
+  -h, --help          Show this help
+
+Exit codes: 0 ok, 1 error, 2 Gemini replied with an error message.`);
+  process.exit(code);
+}
+
+function parseArgs(argv: string[]): Options {
+  const opts: Options = {
+    question: "",
+    json: false,
+    headed: false,
+    verbose: false,
+    login: false,
+    reseed: false,
+    profile: process.env.GEMINI_PROFILE || DEFAULT_PROFILE,
+    executable: process.env.GEMINI_FIREFOX,
+    timeoutMs: ANSWER_TIMEOUT_MS,
+    list: false,
+    last: false,
+    fresh: false,
+    transcript: false,
+    stream: true,
+    color: "auto",
+    serverTimeoutMs: DEFAULT_SERVER_TIMEOUT_MS,
+    serverTimeoutExplicit: false,
+    serve: false,
+    noServer: false,
+    stopServer: false,
+    clearCache: false,
+    status: false,
+  };
+  const parts: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    switch (a) {
+      case "-h": case "--help": usage(0);
+      case "-j": case "--json": opts.json = true; break;
+      case "-l": case "--list": opts.list = true; break;
+      case "-s": case "--search": opts.search = argv[++i] ?? usage(1); break;
+      case "--session": opts.session = argv[++i] ?? usage(1); break;
+      case "--last": opts.last = true; break;
+      case "--new": opts.fresh = true; break;
+      case "--transcript": case "--dump": opts.transcript = true; break;
+      case "--stream": opts.stream = true; break;
+      case "--no-stream": opts.stream = false; break;
+      case "--color": {
+        const mode = (argv[++i] ?? "").toLowerCase();
+        if (mode !== "auto" && mode !== "always" && mode !== "never") usage(1);
+        opts.color = mode as ColorMode;
+        break;
+      }
+      case "--headed": opts.headed = true; break;
+      case "-v": case "--verbose": opts.verbose = true; break;
+      case "--login": opts.login = true; break;
+      case "--reseed": opts.reseed = true; break;
+      case "--server-timeout": {
+        const sec = Number(argv[++i]);
+        if (!Number.isFinite(sec) || sec < 0) usage(1);
+        opts.serverTimeoutMs = Math.round(sec * 1000);
+        opts.serverTimeoutExplicit = true;
+        break;
+      }
+      case "--no-server": opts.noServer = true; break;
+      case "--stop-server": opts.stopServer = true; break;
+      case "--clear-cache": opts.clearCache = true; break;
+      case "--status": opts.status = true; break;
+      case "--serve": opts.serve = true; break;
+      case "-p": case "--profile": opts.profile = argv[++i] ?? usage(1); break;
+      case "-e": case "--executable": opts.executable = argv[++i] ?? usage(1); break;
+      case "-t": case "--timeout": opts.timeoutMs = (Number(argv[++i]) || 180) * 1000; break;
+      default:
+        if (a.startsWith("-") && a !== "-") usage(1);
+        parts.push(a);
+    }
+  }
+  opts.question = parts.join(" ").trim();
+  if (!opts.question && !opts.login && !opts.list && !opts.search && !opts.serve && !opts.stopServer && !opts.clearCache && !opts.status && !opts.transcript) {
+    if (!process.stdin.isTTY) opts.question = readFileSync(0, "utf8").trim();
+    if (!opts.question && !opts.session && !opts.last) usage(1);
+  }
+  if (opts.session && (opts.last || opts.fresh)) usage(1);
+  // A transcript defaults to the most recent chat.
+  if (opts.transcript && !opts.session && !opts.last) opts.last = true;
+  if (opts.json && opts.stream) opts.stream = false; // keep stdout valid JSON
+  return opts;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const START = Date.now();
+const fmtElapsed = (ms: number) => (ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(2)}s`);
+const log = (opts: Options, msg: string) => {
+  if (opts.logSink) return opts.logSink(msg);
+  if (opts.verbose) process.stderr.write(`${dim("[gemini]")} ${dim(`+${fmtElapsed(Date.now() - START)}`)} ${msg}\n`);
+};
+/** Human-facing diagnostic on stderr, rustc-style. */
+const warn = (msg: string) => process.stderr.write(`${warnMessage(msg)}\n`);
+const note = (msg: string) => process.stderr.write(`${noteMessage(msg)}\n`);
+
+/** True when a directory holds a usable Firefox session. */
+function hasSession(dir: string): boolean {
+  return existsSync(join(dir, "cookies.sqlite")) && existsSync(join(dir, "key4.db"));
+}
+
+/** Consistent copy of a live SQLite DB; falls back to raw file + WAL copy. */
+function copyCookies(src: string, dst: string): void {
+  try {
+    const db = new Database(src, { readonly: true });
+    db.exec(`VACUUM INTO '${dst.replaceAll("'", "''")}'`);
+    db.close();
+    return;
+  } catch {
+    // fall through
+  }
+  copyFileSync(src, dst);
+  for (const suffix of ["-wal", "-shm"]) {
+    if (existsSync(src + suffix)) copyFileSync(src + suffix, dst + suffix);
+  }
+}
+
+/** Count cookies matching a WHERE clause on a throwaway copy (live DBs are often locked). */
+function cookieCountWhere(dir: string, where: string): number {
+  const tmp = join(tmpdir(), `gemini-count-${process.pid}-${Math.random().toString(36).slice(2)}.sqlite`);
+  try {
+    copyCookies(join(dir, "cookies.sqlite"), tmp);
+    const db = new Database(tmp, { readonly: true });
+    const row = db.query(`select count(*) as n from moz_cookies where ${where}`).get() as { n?: number } | null;
+    db.close();
+    return row?.n ?? 0;
+  } catch {
+    return -1;
+  } finally {
+    Bun.spawnSync(["rm", "-f", tmp, tmp + "-wal", tmp + "-shm"]);
+  }
+}
+
+function googleCookieCount(dir: string): number {
+  return cookieCountWhere(dir, "host like '%google.com%'");
+}
+
+function hasAuthCookies(dir: string): boolean {
+  return cookieCountWhere(dir, "host = '.google.com' and name in ('SID','__Secure-1PSID')") !== 0;
+}
+
+function copySession(src: string, dst: string): void {
+  mkdirSync(dst, { recursive: true, mode: 0o700 });
+  chmodSync(dst, 0o700);
+  copyCookies(join(src, "cookies.sqlite"), join(dst, "cookies.sqlite"));
+  for (const f of ["key4.db", "cert9.db", "pkcs11.txt"]) {
+    const from = join(src, f);
+    if (existsSync(from)) {
+      copyFileSync(from, join(dst, f));
+      chmodSync(join(dst, f), 0o600);
+    }
+  }
+  chmodSync(join(dst, "cookies.sqlite"), 0o600);
+}
+
+/** Firefox profiles from profiles.ini, default first. */
+function firefoxProfiles(): string[] {
+  const base = join(HOME, ".mozilla", "firefox");
+  const ini = join(base, "profiles.ini");
+  if (!existsSync(ini)) return [];
+  const text = readFileSync(ini, "utf8");
+  const defaults = [...text.matchAll(/^Default=(.+)$/gm)].map((m) => m[1].trim());
+  const paths = [...text.matchAll(/^Path=(.+)$/gm)].map((m) => m[1].trim());
+  return [...new Set([...defaults, ...paths])].map((p) => (p.startsWith("/") ? p : join(base, p)));
+}
+
+function seedProfile(dir: string, opts: Options): void {
+  // Our profile dir is disposable cache: stale web storage (accounts.google.com)
+  // can shadow freshly copied cookies, so start from an empty directory.
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  for (const entry of readdirSync(dir)) rmSync(join(dir, entry), { recursive: true, force: true });
+
+  const candidates = [process.env.GEMINI_COOKIE_SOURCE, MCP_PROFILE, ...firefoxProfiles()].filter(
+    (p): p is string => !!p && existsSync(p)
+  );
+  const usable = candidates.filter(hasSession);
+  // Prefer the first source that actually carries Google auth cookies; cookie
+  // volume alone is misleading (extra jars can shadow the signed-in partition).
+  const source = usable.find(hasAuthCookies) ?? usable[0];
+
+  if (!source) {
+    throw new Error("No Firefox session found to seed from.\nLog into Google in Firefox first, or run: gemini.ts --login");
+  }
+  log(opts, `seeding ${dir} from ${source} (${googleCookieCount(source)} google cookies)`);
+  copySession(source, dir);
+}
+
+function ensureProfile(opts: Options): void {
+  mkdirSync(opts.profile, { recursive: true, mode: 0o700 });
+  if (opts.reseed || !hasSession(opts.profile)) seedProfile(opts.profile, opts);
+}
+
+/** One daemon per profile, addressed by a unix socket in the cache dir. */
+function socketPath(profile: string): string {
+  if (profile === DEFAULT_PROFILE) return join(CACHE_DIR, "server.sock");
+  const h = new Bun.CryptoHasher("sha256").update(profile).digest("hex").slice(0, 12);
+  return join(CACHE_DIR, `server-${h}.sock`);
+}
+
+/* Startup lock: without it, two clients can start two daemons that fight over
+ * the same profile and socket. */
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function acquireDaemonLock(sock: string): boolean {
+  const lock = `${sock}.lock`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(lock, "wx", 0o600);
+      writeSync(fd, String(process.pid));
+      closeSync(fd);
+      return true;
+    } catch {
+      try {
+        const pid = Number(readFileSync(lock, "utf8").trim());
+        if (pid && !pidAlive(pid)) {
+          rmSync(lock, { force: true });
+          continue;
+        }
+      } catch {}
+      return false;
+    }
+  }
+  return false;
+}
+
+function releaseDaemonLock(sock: string): void {
+  try {
+    rmSync(`${sock}.lock`, { force: true });
+  } catch {}
+}
+
+function daemonPidFromLock(sock: string): number | null {
+  try {
+    const pid = Number(readFileSync(`${sock}.lock`, "utf8").trim());
+    return pid && pidAlive(pid) ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+/* --------------------------- status helpers --------------------------- */
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatAge(ms: number): string {
+  if (ms < 1000) return "just now";
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `${s}s ago`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  return `${Math.floor(h / 24)}d ago`;
+}
+
+function formatDuration(ms: number): string {
+  const s = Math.floor(ms / 1000);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  return [h ? `${h}h` : "", m ? `${m}m` : "", `${sec}s`].filter(Boolean).join("");
+}
+
+function pathSize(dir: string): number {
+  let total = 0;
+  const walk = (d: string) => {
+    let entries;
+    try {
+      entries = readdirSync(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const p = join(d, e.name);
+      try {
+        if (e.isDirectory()) walk(p);
+        else if (e.isFile()) total += statSync(p).size;
+      } catch {}
+    }
+  };
+  walk(dir);
+  return total;
+}
+
+function fileInfo(path: string): { exists: boolean; size: number; ageMs: number } {
+  try {
+    const s = statSync(path);
+    return { exists: true, size: s.size, ageMs: Date.now() - s.mtimeMs };
+  } catch {
+    return { exists: false, size: 0, ageMs: 0 };
+  }
+}
+
+function playwrightCacheDir(): string | null {
+  try {
+    const resolved = decodeURIComponent(import.meta.resolve("playwright").replace(/^file:\/\//, ""));
+    return resolved.slice(0, resolved.lastIndexOf("/"));
+  } catch {
+    return null;
+  }
+}
+
+function firefoxPidFor(profile: string): number | null {
+  try {
+    const out = Bun.spawnSync(["pgrep", "-f", `firefox.*${profile}`], { stdout: "pipe" });
+    const pid = Number(out.stdout.toString().trim().split("\n")[0]);
+    return pid || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Send one request to the daemon and return the first reply frame. */
+async function queryDaemon(path: string, req: any, timeoutMs = 4_000): Promise<Frame | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (f: Frame | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(f);
+    };
+    const timer = setTimeout(() => done(null), timeoutMs);
+    openFrames(path, (f) => {
+      if (f.t === "__closed") return done(null);
+      if (f.t === "status" || f.t === "fail") {
+        clearTimeout(timer);
+        done(f.t === "status" ? f : null);
+      }
+    })
+      .then((s) => {
+        try {
+          s.write(JSON.stringify(req) + "\n");
+        } catch {
+          done(null);
+        }
+      })
+      .catch(() => done(null));
+  });
+}
+
+async function showStatus(opts: Options): Promise<void> {
+  const sock = socketPath(opts.profile);
+  const running = await canConnect(sock);
+  const daemon = running ? await queryDaemon(sock, { op: "status" }) : null;
+  const info = daemon?.info ?? null;
+  const lockPid = daemonPidFromLock(sock);
+  const cache = fileInfo(SESSIONS_CACHE);
+  const cached = readSessionCache();
+  const profileSize = existsSync(opts.profile) ? pathSize(opts.profile) : 0;
+
+  const data = {
+    backgroundBrowser: {
+      running,
+      pid: info?.pid ?? lockPid,
+      uptimeMs: info?.uptimeMs ?? null,
+      idleTimeoutMs: info?.idleMs ?? opts.serverTimeoutMs,
+      booted: info?.booted ?? false,
+      busy: info?.busy ?? 0,
+      signedIn: info?.signedIn ?? null,
+      pageUrl: info?.url ?? null,
+      firefoxPid: running ? firefoxPidFor(opts.profile) : null,
+      socket: sock,
+    },
+    profile: {
+      path: opts.profile,
+      exists: existsSync(opts.profile),
+      seeded: hasSession(opts.profile),
+      sizeBytes: profileSize,
+      size: formatBytes(profileSize),
+    },
+    sessionCache: {
+      path: SESSIONS_CACHE,
+      exists: cache.exists,
+      chats: cached.length,
+      sizeBytes: cache.size,
+      size: formatBytes(cache.size),
+      updated: cache.exists ? formatAge(cache.ageMs) : null,
+    },
+    firefoxExecutable: opts.executable ?? findFirefoxExecutable() ?? null,
+    playwright: playwrightCacheDir(),
+  };
+
+  if (opts.json) {
+    console.log(JSON.stringify(data, null, 2));
+    return;
+  }
+
+  const b = data.backgroundBrowser;
+  const label = (s: string) => outBold(s.padEnd(19));
+  console.log(label("background browser"), b.running ? outBold("running") : "stopped");
+  if (b.running) {
+    console.log(label("  pid"), `${b.pid}${b.firefoxPid ? ` (firefox ${b.firefoxPid})` : ""}`);
+    if (b.uptimeMs != null) console.log(label("  uptime"), formatDuration(b.uptimeMs));
+    console.log(label("  idle timeout"), `${b.idleTimeoutMs / 1000}s`);
+    const auth = b.signedIn === true ? ", signed in" : b.signedIn === false ? ", signed out" : "";
+    console.log(label("  state"), `${b.booted ? "browser loaded" : "starting"}${b.busy ? ", busy" : ""}${auth}`);
+    if (b.pageUrl) console.log(label("  page"), b.pageUrl);
+  }
+  console.log(label("socket"), b.socket);
+  console.log(
+    label("profile"),
+    `${data.profile.path} (${data.profile.size}${data.profile.seeded ? ", seeded" : ", empty"})`
+  );
+  console.log(
+    label("session cache"),
+    data.sessionCache.exists
+      ? `${data.sessionCache.chats} chats, ${data.sessionCache.size}, updated ${data.sessionCache.updated}`
+      : "empty"
+  );
+  console.log(label("playwright"), data.playwright ?? "(not cached)");
+  console.log(label("firefox"), data.firefoxExecutable ?? "(not found)");
+}
+
+/* Session list cached on disk: resolving a title then needs no extra page load. */
+const SESSIONS_CACHE = join(CACHE_DIR, "sessions.json");
+
+function readSessionCache(): Session[] {
+  try {
+    const data = JSON.parse(readFileSync(SESSIONS_CACHE, "utf8"));
+    return Array.isArray(data?.sessions) ? data.sessions : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeSessionCache(sessions: Session[]): void {
+  if (!sessions.length) return;
+  try {
+    mkdirSync(CACHE_DIR, { recursive: true, mode: 0o700 });
+    Bun.write(SESSIONS_CACHE, JSON.stringify({ updated: Date.now(), sessions }));
+  } catch {}
+}
+
+/** A cached chat whose title matches uniquely, or null if ambiguous/unknown. */
+function matchSessionCache(ref: string): Session | null {
+  if (/^https?:\/\//i.test(ref) || /^[0-9a-f]{6,}$/i.test(ref)) return null;
+  const needle = ref.toLowerCase();
+  const hits = readSessionCache().filter((s) => s.title.toLowerCase().includes(needle));
+  return hits.length === 1 ? hits[0] : null;
+}
+
+/** Newest Playwright Firefox build present on disk (revision-check bypassed). */
+function findFirefoxExecutable(): string | undefined {
+  if (!existsSync(BROWSER_CACHE)) return undefined;
+  const revs = readdirSync(BROWSER_CACHE)
+    .filter((d) => /^firefox-\d+$/.test(d))
+    .sort((a, b) => Number(b.split("-")[1]) - Number(a.split("-")[1]));
+  for (const rev of revs) {
+    const exe = join(BROWSER_CACHE, rev, "firefox", "firefox");
+    if (existsSync(exe)) return exe;
+  }
+  return undefined;
+}
+
+async function loadPlaywright(opts: Options): Promise<any> {
+  try {
+    return await import("playwright");
+  } catch {
+    process.stderr.write(`${dim("[gemini]")} playwright not cached yet, populating bun cache...\n`);
+    Bun.spawnSync([process.execPath, "x", "--package", "playwright@1.65.1", "--", "bun", "-e", "0"], {
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    try {
+      return await import("playwright");
+    } catch {
+      throw new Error(
+        "Playwright is not available.\nRun once with: bunx --package playwright -- bun " + process.argv[1] + ' "question"'
+      );
+    }
+  }
+}
+
+async function hasComposer(page: any, timeoutMs = 30_000): Promise<boolean> {
+  try {
+    await page.getByRole("textbox", { name: "Enter a prompt for Gemini" }).waitFor({ state: "visible", timeout: timeoutMs });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function loginError(page: any): Promise<Error> {
+  const body = (await page.locator("body").innerText().catch(() => "")).replace(/\s+/g, " ").slice(0, 200);
+  if (/accounts\.google\.com/.test(page.url()) || /sign in/i.test(body)) {
+    return new Error("Not signed in to Google. Run: gemini.ts --login  (or --reseed)");
+  }
+  return new Error(`Gemini UI not ready (url=${page.url()}): ${body}`);
+}
+
+async function loadSessions(page: any): Promise<Session[]> {
+  await page.waitForSelector('a[href^="/app/"]', { state: "attached", timeout: 15_000 }).catch(() => {});
+  const sessions: Session[] = await page.evaluate(() => {
+    const seen = new Set<string>();
+    const out: any[] = [];
+    for (const a of document.querySelectorAll('a[href^="/app/"]')) {
+      const href = a.getAttribute("href") || "";
+      const m = href.match(/^\/app\/([0-9a-z]+)$/i);
+      if (!m) continue;
+      const id = m[1];
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push({
+        id,
+        title: ((a.getAttribute("aria-label") || a.textContent || "") as string).trim().replace(/\s+/g, " "),
+        url: `https://gemini.google.com/app/${id}`,
+      });
+    }
+    return out;
+  });
+  writeSessionCache(sessions);
+  return sessions;
+}
+
+function printSessions(sessions: Session[], opts: Options): void {
+  if (opts.json) {
+    console.log(JSON.stringify(sessions, null, 2));
+    return;
+  }
+  const width = Math.max(...sessions.map((s) => s.id.length), 8);
+  for (const s of sessions) console.log(`${outDim(s.id.padEnd(width))}  ${s.title || outDim("(untitled)")}`);
+}
+
+type Turn = { role: "user" | "model"; text: string };
+
+/** Every question/answer pair in the current conversation, in order. */
+async function readTranscript(page: any): Promise<Turn[]> {
+  await page
+    .waitForSelector("div.conversation-container", { state: "attached", timeout: 20_000 })
+    .catch(() => {});
+  return page.evaluate(() => {
+    // Gemini's user-query holds the question twice (screen-reader + visible).
+    const clean = (s: string) => {
+      let t = (s || "").trim();
+      while (/^You said\s+/i.test(t)) t = t.replace(/^You said\s+/i, "").trim();
+      if (t.length >= 2 && t.length % 2 === 0) {
+        const h = t.length / 2;
+        if (t.slice(0, h).trim() === t.slice(h).trim()) t = t.slice(0, h).trim();
+      }
+      return t;
+    };
+    const out: { role: "user" | "model"; text: string }[] = [];
+    for (const c of document.querySelectorAll("div.conversation-container")) {
+      const q = clean(((c.querySelector("user-query") as any)?.innerText || "") as string);
+      const a = ((c.querySelector("model-response message-content") as any)?.innerText || "").trim();
+      if (q) out.push({ role: "user", text: q });
+      if (a) out.push({ role: "model", text: a });
+    }
+    return out;
+  });
+}
+
+function printTranscript(turns: Turn[], opts: Options, url: string): void {
+  if (opts.json) {
+    console.log(JSON.stringify({ url, messages: turns }, null, 2));
+    return;
+  }
+  for (const t of turns) {
+    const who = t.role === "user" ? outBold("You") : outBold("Gemini");
+    process.stdout.write(`${who}${outDim(":")}\n${t.text}\n\n`);
+  }
+}
+
+function directSessionUrl(ref: string): string | null {
+  if (/^https?:\/\//i.test(ref)) {
+    const id = ref.match(/\/app\/([0-9a-z]+)/i)?.[1];
+    return id ? `${ORIGIN}/app/${id}` : null;
+  }
+  if (/^[0-9a-f]{6,}$/i.test(ref)) return `${ORIGIN}/app/${ref}`;
+  return null;
+}
+
+/** Session list, reloading the app once if the sidebar has not rendered yet. */
+async function loadSessionsResilient(page: any, opts: Options): Promise<Session[]> {
+  // The sidebar's chat list only appears once the account has loaded.
+  log(opts, "waiting for account");
+  await page
+    .waitForSelector('a[href*="SignOutOptions"]', { state: "attached", timeout: 20_000 })
+    .catch(() => {});
+  log(opts, "reading chat list");
+  let sessions = await loadSessions(page);
+  if (sessions.length) {
+    log(opts, `found ${sessions.length} chats`);
+    return sessions;
+  }
+  log(opts, "chat list empty; reloading the app");
+  if (!String(page.url()).startsWith(ORIGIN)) {
+    await page.goto(NEW_CHAT_URL, { waitUntil: "domcontentloaded", timeout: 60_000 }).catch(() => {});
+  } else {
+    await page.reload({ waitUntil: "domcontentloaded", timeout: 60_000 }).catch(() => {});
+  }
+  if (await hasComposer(page)) sessions = await loadSessions(page);
+  log(opts, `found ${sessions.length} chats`);
+  return sessions;
+}
+
+async function resolveSession(page: any, ref: string, opts: Options): Promise<Session> {
+  if (/^https?:\/\//i.test(ref)) {
+    const id = ref.match(/\/app\/([0-9a-z]+)/i)?.[1];
+    if (!id) throw new Error(`Not a Gemini chat URL: ${ref}`);
+    return { id, title: "", url: `${ORIGIN}/app/${id}` };
+  }
+  if (/^[0-9a-f]{6,}$/i.test(ref)) {
+    const sessions = await loadSessionsResilient(page, opts);
+    const hit = sessions.find((s) => s.id.toLowerCase().startsWith(ref.toLowerCase()));
+    return hit ?? { id: ref, title: "", url: `${ORIGIN}/app/${ref}` };
+  }
+  const cached = matchSessionCache(ref);
+  if (cached) {
+    log(opts, `matched "${cached.title}" (${cached.id})`);
+    return cached;
+  }
+  log(opts, "loading chat list");
+  const sessions = await loadSessionsResilient(page, opts);
+  const needle = ref.toLowerCase();
+  const hits = sessions.filter((s) => s.title.toLowerCase().includes(needle));
+  if (!hits.length) {
+    throw new Error(`No recent chat matches "${ref}". Try: gemini.ts --search "${ref}"`);
+  }
+  if (hits.length > 1) {
+    process.stderr.write(`${warnLabel("warning")}: ${hits.length} chats match "${ref}":\n`);
+    printSessions(hits, { ...opts, json: false });
+    throw new Error("Be more specific, or pass the chat id");
+  }
+  log(opts, `matched "${hits[0].title}" (${hits[0].id})`);
+  return hits[0];
+}
+
+type StreamState = {
+  printed: string;
+  latest: string;
+};
+
+/** Punctuation-insensitive key used to recognise the submitted question. */
+function questionKey(question: string): string {
+  return question
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .slice(0, 40);
+}
+
+/** Normalised key + finder, duplicated into the page (no window state to lose). */
+function countMatchingTurns(page: any, key: string): Promise<number> {
+  return page.evaluate((k: string) => {
+    const norm = (s: string) => (s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    let n = 0;
+    for (const c of document.querySelectorAll("div.conversation-container")) {
+      const q = c.querySelector("user-query");
+      if (q && norm((q as any).innerText).includes(k)) n++;
+    }
+    return n;
+  }, key);
+}
+
+/** Attach a MutationObserver + binding that pushes message text on every change.
+ *  Only the turn answering `key` is reported, so old answers are ignored. */
+async function attachStream(
+  page: any,
+  name: string,
+  onText: (text: string) => void,
+  key: string,
+  baseline: number
+): Promise<void> {
+  await page.exposeBinding(name, (_src: any, text: string) => onText(text));
+  await page.evaluate(
+    ({ emitName, key, baseline }: { emitName: string; key: string; baseline: number }) => {
+      const w = window as any;
+      if (w.__geminiObs) w.__geminiObs.disconnect();
+      w.__geminiWait = null;
+      const norm = (s: string) => (s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+      const findTurn = (k: string, b: number) => {
+        const hits: Element[] = [];
+        for (const c of document.querySelectorAll("div.conversation-container")) {
+          const q = c.querySelector("user-query");
+          if (q && norm((q as any).innerText).includes(k)) hits.push(c);
+        }
+        return hits.length > b ? hits[hits.length - 1] : null;
+      };
+      const read = () => {
+        const turn = findTurn(key, baseline);
+        const mc = turn ? turn.querySelector("model-response message-content") : null;
+        // Emit nothing until our turn exists: never print a previous answer.
+        if (mc) w[emitName]((mc.innerText || "").trim());
+      };
+      let pending = false;
+      const schedule = () => {
+        if (pending) return;
+        pending = true;
+        requestAnimationFrame(() => {
+          pending = false;
+          read();
+        });
+      };
+      w.__geminiObs = new MutationObserver(schedule);
+      w.__geminiObs.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
+      read();
+    },
+    { emitName: name, key, baseline }
+  );
+}
+
+function makePrinter(opts: Options) {
+  const state: StreamState = { printed: "", latest: "" };
+  const sink = opts.json ? process.stderr : process.stdout;
+  const collapse = (s: string) => s.replace(/\s+/g, " ").trim();
+  const commonPrefix = (a: string, b: string) => {
+    const n = Math.min(a.length, b.length);
+    let i = 0;
+    while (i < n && a[i] === b[i]) i++;
+    return i;
+  };
+  // Print only what is new. Gemini re-renders markdown as it streams, so a
+  // revision that differs only in whitespace is ignored, and a revision that
+  // only appends (modulo whitespace) prints just the appended part.
+  const emit = (text: string) => {
+    state.latest = text;
+    if (!opts.stream) return;
+    if (text === state.printed) return;
+    const cp = collapse(state.printed);
+    const ct = collapse(text);
+    if (ct === cp) {
+      state.printed = text;
+      return;
+    }
+    if (text.startsWith(state.printed)) {
+      const delta = text.slice(state.printed.length);
+      if (delta) sink.write(delta);
+      state.printed = text;
+      return;
+    }
+    if (state.printed.startsWith(text)) {
+      state.printed = text;
+      return;
+    }
+    if (cp.length > 0 && ct.startsWith(cp)) {
+      // Whitespace changed, then more was appended: print only the new tail.
+      let seen = 0;
+      let i = 0;
+      while (i < text.length && seen < cp.length) {
+        if (!/\s/.test(text[i])) seen++;
+        i++;
+      }
+      const delta = text.slice(i);
+      if (delta) sink.write(delta);
+      state.printed = text;
+      return;
+    }
+    const c = commonPrefix(state.printed, text);
+    if (c >= 24) sink.write("\n" + text.slice(c));
+    else sink.write((state.printed ? "\n" : "") + text);
+    state.printed = text;
+  };
+  return {
+    state,
+    push: emit,
+    finish: (final: string) => {
+      emit(final);
+      if (opts.stream) {
+        if (opts.json) process.stderr.write("\n");
+        else process.stdout.write("\n");
+      }
+      state.printed = final;
+    },
+  };
+}
+
+/**
+ * Completion detection, checked on every animation frame:
+ *   1. Gemini shows a "Stop response" control while generating and removes it
+ *      when done — presence (not CSS visibility) is the signal.
+ *   2. Once it is gone, the turn is final when its feedback controls appear
+ *      (thumbs up/down or "Redo"), with a short text-stability fallback.
+ * Always reads from the turn that matches `key`, never from an older answer.
+ */
+async function waitForAnswer(page: any, timeoutMs: number, key: string, baseline: number): Promise<string> {
+  let settled = false;
+  await page
+    .waitForFunction(
+      ({ stableMs, key, baseline }: { stableMs: number; key: string; baseline: number }) => {
+        const w = window as any;
+        const visible = (el: Element | null) => {
+          if (!el) return false;
+          const r = (el as any).getBoundingClientRect();
+          if (r.width === 0 && r.height === 0) return false;
+          const cs = getComputedStyle(el);
+          return cs.display !== "none" && cs.visibility !== "hidden" && cs.opacity !== "0";
+        };
+        const stop = visible(document.querySelector('[aria-label="Stop response"]'));
+        const norm = (s: string) => (s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+        const hits: Element[] = [];
+        for (const c of document.querySelectorAll("div.conversation-container")) {
+          const q = c.querySelector("user-query");
+          if (q && norm((q as any).innerText).includes(key)) hits.push(c);
+        }
+        const turn = hits.length > baseline ? hits[hits.length - 1] : null;
+        const mc = turn ? turn.querySelector("model-response message-content") : null;
+        const text = mc ? (mc.innerText || "").trim() : "";
+        const feedback =
+          !!turn &&
+          [...turn.querySelectorAll("button")].some(
+            (b) => visible(b) && /^(good response|bad response|redo)$/i.test(b.getAttribute("aria-label") || "")
+          );
+        const st = w.__geminiWait || (w.__geminiWait = { text: "", since: performance.now(), seenStop: false });
+        if (text !== st.text) {
+          st.text = text;
+          st.since = performance.now();
+        }
+        if (stop) st.seenStop = true;
+        if (!text || stop) return false;
+        if (feedback) return true;
+        // Fallback for answers that never showed a Stop control (cached/fast).
+        return st.seenStop ? performance.now() - st.since >= 250 : performance.now() - st.since >= stableMs;
+      },
+      { stableMs: STABLE_MS, key, baseline },
+      { polling: "raf", timeout: timeoutMs }
+    )
+    .then(() => {
+      settled = true;
+    })
+    .catch(() => {});
+
+  if (!settled) {
+    const stillStreaming = await page.evaluate(() => {
+      const el = document.querySelector('[aria-label="Stop response"]');
+      if (!el) return false;
+      const r = (el as any).getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      return !(r.width === 0 && r.height === 0) && cs.display !== "none" && cs.visibility !== "hidden";
+    });
+    if (stillStreaming) {
+      throw new Error(`Gemini did not finish within ${Math.round(timeoutMs / 1000)}s (raise --timeout)`);
+    }
+    throw new Error("Could not find the answer for this question (submit may have failed)");
+  }
+
+  // Let the final render settle for two frames.
+  await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
+
+  return page.evaluate(
+    ({ key, baseline }: { key: string; baseline: number }) => {
+      const norm = (s: string) => (s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+      const hits: Element[] = [];
+      for (const c of document.querySelectorAll("div.conversation-container")) {
+        const q = c.querySelector("user-query");
+        if (q && norm((q as any).innerText).includes(key)) hits.push(c);
+      }
+      const turn = hits.length > baseline ? hits[hits.length - 1] : null;
+      const mc = turn ? turn.querySelector("model-response message-content") : null;
+      return mc ? (mc.innerText || "").trim() : "";
+    },
+    { key, baseline }
+  );
+}
+
+const STOP_PRESENT = `() => {
+  const el = document.querySelector('[aria-label="Stop response"]');
+  if (!el) return false;
+  const r = el.getBoundingClientRect();
+  const cs = getComputedStyle(el);
+  return !(r.width === 0 && r.height === 0) && cs.display !== "none" && cs.visibility !== "hidden";
+}`;
+
+/** A timed-out or abandoned request may still be generating; reset the page. */
+async function ensurePageIdle(page: any, opts?: Options): Promise<void> {
+  const stopPresent = () => page.evaluate(STOP_PRESENT).catch(() => false);
+  if (!(await stopPresent())) return;
+  if (opts) log(opts, "clearing a leftover generation (stop button present)");
+
+  // Ask Gemini to stop, then give it a moment to unwind.
+  await page.click('[aria-label="Stop response"]').catch(() => {});
+  const cleared = await page
+    .waitForFunction(`() => !(${STOP_PRESENT})()`, null, { polling: "raf", timeout: 8_000 })
+    .then(() => true)
+    .catch(() => false);
+  if (cleared) return;
+
+  // Still stuck: reload, then fall back to a clean chat.
+  if (opts) log(opts, "generation stuck; reloading the page");
+  await page.reload({ waitUntil: "domcontentloaded", timeout: 60_000 }).catch(() => {});
+  if (!(await stopPresent())) return;
+  if (opts) log(opts, "still stuck; opening a new chat");
+  await page.goto(NEW_CHAT_URL, { waitUntil: "domcontentloaded", timeout: 60_000 }).catch(() => {});
+}
+
+type Sink = {
+  push: (text: string) => void;
+  finish: (text: string) => void;
+};
+
+async function ask(page: any, question: string, opts: Options, t0: number, sink?: Sink) {
+  // Clear any leftover generation from a previous, abandoned request.
+  await ensurePageIdle(page, opts);
+
+  const box = page.getByRole("textbox", { name: "Enter a prompt for Gemini" });
+  log(opts, "waiting for composer");
+  await box.waitFor({ state: "visible", timeout: 45_000 });
+  if ((await box.innerText()).trim().length > 0) await box.fill("");
+
+  const key = questionKey(question);
+  // How many turns already match this question (normally 0).
+  const baseline = await countMatchingTurns(page, key);
+
+  const out = sink ?? makePrinter(opts);
+  let firstToken = 0;
+  await attachStream(
+    page,
+    `__geminiEmit${process.pid}_${Math.random().toString(36).slice(2)}`,
+    (text: string) => {
+      if (!firstToken && text) {
+        firstToken = Date.now();
+        log(opts, `first tokens after ${firstToken - t0}ms`);
+      }
+      out.push(text);
+    },
+    key,
+    baseline
+  );
+
+  log(opts, "submitting");
+  await box.fill(question);
+  await box.press("Enter");
+
+  // Confirm the request actually left: our turn exists or Gemini is working.
+  const started = await page
+    .waitForFunction(
+      (key: string) => {
+        const el = document.querySelector('[aria-label="Stop response"]');
+        if (el) {
+          const r = (el as any).getBoundingClientRect();
+          const cs = getComputedStyle(el);
+          if (!(r.width === 0 && r.height === 0) && cs.display !== "none" && cs.visibility !== "hidden") return true;
+        }
+        const norm = (s: string) => (s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+        for (const c of document.querySelectorAll("div.conversation-container")) {
+          const q = c.querySelector("user-query");
+          if (q && norm((q as any).innerText).includes(key)) return true;
+        }
+        return false;
+      },
+      key,
+      { polling: "raf", timeout: 20_000 }
+    )
+    .then(() => true)
+    .catch(() => false);
+  if (!started) throw new Error("Gemini never started answering (submit failed?)");
+  log(opts, "request accepted; waiting for the answer");
+
+  const answer = await waitForAnswer(page, opts.timeoutMs, key, baseline);
+  log(opts, `answer complete (${answer.length} chars)`);
+  out.finish(answer);
+  return { answer, ms: Date.now() - t0 };
+}
+
+/** One quiet retry; provider hiccups are common on the free tier. */
+async function askWithRetry(page: any, question: string, opts: Options, t0: number, sink?: Sink) {
+  let { answer, ms } = await ask(page, question, opts, t0, sink);
+  let error = !answer.trim() || isErrorAnswer(answer);
+  if (error) {
+    log(opts, "provider returned an error (or nothing), retrying once");
+    await sleep(500);
+    ({ answer, ms } = await ask(page, question, opts, t0, sink));
+    error = !answer.trim() || isErrorAnswer(answer);
+  }
+  return { answer, error, ms };
+}
+
+function isErrorAnswer(text: string): boolean {
+  return /encountering an error|something went wrong|having a hard time|please try (again|your request)/i.test(text);
+}
+
+async function launch(firefox: any, profile: string, opts: Options): Promise<any> {
+  const launchOpts = {
+    headless: !opts.headed,
+    executablePath: opts.executable ?? findFirefoxExecutable(),
+    viewport: { width: 1280, height: 900 },
+  };
+  try {
+    return await firefox.launchPersistentContext(profile, launchOpts);
+  } catch (err: any) {
+    if (/already running|profile.*(in use|locked)|SingletonLock/i.test(String(err?.message))) {
+      log(opts, "profile is locked, using a temporary copy");
+      const tmp = join(tmpdir(), `gemini-cli-${process.pid}-${Date.now()}`);
+      copySession(profile, tmp);
+      const ctx = await firefox.launchPersistentContext(tmp, launchOpts);
+      process.on("exit", () => Bun.spawnSync(["rm", "-rf", tmp]));
+      return ctx;
+    }
+    throw err;
+  }
+}
+
+async function startContext(opts: Options, t0: number): Promise<{ context: any; page: any }> {
+  ensureProfile(opts);
+  log(opts, "loading playwright");
+  const { firefox } = await loadPlaywright(opts);
+  log(opts, `browser executable: ${opts.executable ?? findFirefoxExecutable() ?? "(playwright default)"}`);
+  log(opts, "launching firefox");
+  const context = await launch(firefox, opts.profile, opts);
+  log(opts, `browser ready in ${Date.now() - t0}ms`);
+  const page = context.pages()[0] ?? (await context.newPage());
+  return { context, page };
+}
+
+async function requireSignIn(page: any): Promise<void> {
+  const signedIn = await page
+    .waitForSelector('a[href*="SignOutOptions"]', { state: "attached", timeout: 20_000 })
+    .then(() => true)
+    .catch(() => false);
+  if (!signedIn) {
+    throw new Error("History and session commands need a signed-in profile. Run: gemini.ts --login");
+  }
+}
+
+/** Navigate the shared page to the chat requested by a call.
+ *  With no --session/--last, a clean chat is the default. */
+async function goToRequestedChat(
+  page: any,
+  req: { session?: string; last?: boolean; fresh?: boolean },
+  opts: Options
+): Promise<void> {
+  // A brand-new page has no sidebar; load Gemini so titles can be resolved.
+  if (!String(page.url()).startsWith(ORIGIN)) {
+    log(opts, "opening gemini");
+    await page.goto(NEW_CHAT_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
+  }
+  // Wait for the app (and its sidebar) before trying to resolve a title.
+  log(opts, "waiting for composer");
+  if (!(await hasComposer(page))) throw await loginError(page);
+  let target: string | null = NEW_CHAT_URL;
+  if (req.session) {
+    target = directSessionUrl(req.session) ?? (await resolveSession(page, req.session, opts)).url;
+  } else if (req.last) {
+    log(opts, "loading chat list");
+    const sessions = await loadSessionsResilient(page, opts);
+    if (!sessions.length) throw new Error("No recent chats found");
+    target = sessions[0].url;
+    log(opts, `using last chat: ${sessions[0].title} (${sessions[0].id})`);
+  }
+  if (target && target !== page.url()) {
+    log(opts, `opening chat ${target}`);
+    await page.goto(target, { waitUntil: "domcontentloaded", timeout: 60_000 });
+  }
+}
+
+async function runDirect(opts: Options, t0: number): Promise<number> {
+  const { context, page } = await startContext(opts, t0);
+  let exitCode = 0;
+  try {
+    const directUrl = opts.session ? directSessionUrl(opts.session) : null;
+    log(opts, `opening ${directUrl ?? NEW_CHAT_URL}`);
+    await page.goto(directUrl ?? NEW_CHAT_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
+    log(opts, `page loaded in ${Date.now() - t0}ms`);
+
+    if (opts.login) {
+      note("Sign in to Google in the opened window; waiting for Gemini...");
+      await page.bringToFront().catch(() => {});
+      if (!(await hasComposer(page, 300_000))) throw await loginError(page);
+      note("Session saved.");
+      return 0;
+    }
+
+    log(opts, "waiting for composer");
+    if (!(await hasComposer(page))) throw await loginError(page);
+    log(opts, `composer ready in ${Date.now() - t0}ms`);
+
+    if (opts.list || opts.search || opts.session || opts.last) {
+      log(opts, "checking sign-in");
+      await requireSignIn(page);
+    }
+
+    if (opts.list || opts.search) {
+      log(opts, "loading chat list");
+      let sessions = await loadSessionsResilient(page, opts);
+      if (opts.search) {
+        const needle = opts.search.toLowerCase();
+        sessions = sessions.filter((s) => s.title.toLowerCase().includes(needle));
+        if (!sessions.length && !opts.json) warn(`no recent chat matches "${opts.search}"`);
+      }
+      printSessions(sessions, opts);
+      return 0;
+    }
+
+    await goToRequestedChat(page, opts, opts);
+    if (!(await hasComposer(page))) throw await loginError(page);
+
+    if (opts.transcript) {
+      log(opts, "reading transcript");
+      const turns = await readTranscript(page);
+      printTranscript(turns, opts, page.url());
+      log(opts, `transcript: ${turns.length} messages`);
+      return 0;
+    }
+
+    if (!opts.question) {
+      // Session switch with no question: report where we landed.
+      if (opts.json) console.log(JSON.stringify({ url: page.url() }, null, 2));
+      else console.log(page.url());
+      return 0;
+    }
+
+    const { answer, error } = await askWithRetry(page, opts.question, opts, t0);
+
+    if (opts.json) {
+      console.log(
+        JSON.stringify(
+          { ok: !error, question: opts.question, answer, error, ms: Date.now() - t0, chars: answer.length, url: page.url() },
+          null,
+          2
+        )
+      );
+    }
+
+    if (error) {
+      warn("provider returned an error message");
+      exitCode = 2;
+    }
+    log(opts, `done in ${Date.now() - t0}ms total`);
+    return exitCode;
+  } finally {
+    await context.close().catch(() => {});
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * Background browser: one headless Firefox shared between invocations
+ * over a unix socket, with an idle timeout.
+ * ------------------------------------------------------------------ */
+
+type Frame = { t: string; [k: string]: any };
+
+async function openFrames(path: string, onFrame: (f: Frame) => void): Promise<any> {
+  let buf = "";
+  return Bun.connect({
+    unix: path,
+    socket: {
+      open() {},
+      data(_s: any, d: any) {
+        buf += d.toString();
+        let i: number;
+        while ((i = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, i);
+          buf = buf.slice(i + 1);
+          if (!line.trim()) continue;
+          let f: Frame;
+          try {
+            f = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          onFrame(f);
+        }
+      },
+      close() {
+        onFrame({ t: "__closed" });
+      },
+      error() {
+        onFrame({ t: "__closed" });
+      },
+    },
+  });
+}
+
+async function canConnect(path: string): Promise<boolean> {
+  try {
+    const s = await openFrames(path, () => {});
+    try {
+      s.end();
+    } catch {}
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function ensureServer(opts: Options): Promise<void> {
+  const path = socketPath(opts.profile);
+  if (await canConnect(path)) {
+    log(opts, "background browser is already running");
+    return;
+  }
+  log(opts, "starting background browser");
+
+  const args = [
+    process.execPath,
+    Bun.main,
+    "--serve",
+    "-p",
+    opts.profile,
+  ];
+  if (opts.serverTimeoutExplicit) args.push("--server-timeout", String(opts.serverTimeoutMs / 1000));
+  if (opts.executable) args.push("-e", opts.executable);
+  if (opts.verbose) args.push("-v");
+
+  const child = Bun.spawn(args, { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+  child.unref();
+
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    if (await canConnect(path)) {
+      log(opts, "background browser is ready");
+      return;
+    }
+    await sleep(100);
+  }
+  throw new Error("Background browser did not start; retry with --no-server");
+}
+
+async function stopServer(opts: Options): Promise<void> {
+  const path = socketPath(opts.profile);
+  if (await canConnect(path)) {
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        resolve();
+      };
+      openFrames(path, (f) => {
+        if (f.t === "bye" || f.t === "__closed") finish();
+      })
+        .then((s) => {
+          try {
+            s.write(JSON.stringify({ op: "shutdown" }) + "\n");
+          } catch {}
+          setTimeout(finish, 5_000);
+        })
+        .catch(finish);
+    });
+  }
+  // Kill any orphan that still holds the lock (e.g. after a startup race).
+  const pid = daemonPidFromLock(path);
+  if (pid) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {}
+  }
+  releaseDaemonLock(path);
+}
+
+/** Returns null when no background browser is available. */
+async function runViaServer(opts: Options, t0: number): Promise<number | null> {
+  const path = socketPath(opts.profile);
+  if (!(await canConnect(path))) return null;
+  log(opts, "using background browser");
+
+  const printer = makePrinter(opts);
+  let resolveResult: (v: any) => void = () => {};
+  const result = new Promise<any>((r) => {
+    resolveResult = r;
+  });
+
+  let sock: any;
+  try {
+    sock = await openFrames(path, (f) => {
+      switch (f.t) {
+        case "log":
+          if (opts.verbose) process.stderr.write(`${dim("[gemini]")} ${dim(`+${fmtElapsed(Date.now() - t0)}`)} ${f.msg}\n`);
+          break;
+        case "text":
+          printer.push(String(f.v ?? ""));
+          break;
+        case "sessions":
+          resolveResult({ kind: "sessions", sessions: f.sessions ?? [] });
+          break;
+        case "transcript":
+          resolveResult({ kind: "transcript", turns: f.turns ?? [], url: f.url });
+          break;
+        case "done":
+          printer.finish(String(f.answer ?? ""));
+          resolveResult({ kind: "done", frame: f });
+          break;
+        case "fail":
+          resolveResult({ kind: "fail", message: f.message });
+          break;
+        case "__closed":
+          resolveResult({ kind: "closed" });
+          break;
+      }
+    });
+  } catch {
+    return null;
+  }
+
+  // Only carry an explicit timeout, so a long one set earlier is not reset.
+  const idle = opts.serverTimeoutExplicit ? { idleMs: opts.serverTimeoutMs } : {};
+  // Resolve a title from the cached chat list, so the daemon can navigate
+  // straight to the chat instead of loading a page just to read the sidebar.
+  let sessionRef = opts.session;
+  if (opts.session && !directSessionUrl(opts.session)) {
+    const hit = matchSessionCache(opts.session);
+    if (hit) {
+      sessionRef = hit.id;
+      log(opts, `matched "${hit.title}" (${hit.id})`);
+    }
+  }
+  const req =
+    opts.list || opts.search
+      ? { op: opts.search ? "search" : "list", search: opts.search, ...idle }
+      : {
+          op: "ask",
+          question: opts.question,
+          session: sessionRef,
+          last: opts.last,
+          fresh: opts.fresh,
+          transcript: opts.transcript,
+          timeoutMs: opts.timeoutMs,
+          ...idle,
+        };
+  try {
+    sock.write(JSON.stringify(req) + "\n");
+  } catch {
+    return null;
+  }
+
+  const res = await result;
+  try {
+    sock.end();
+  } catch {}
+
+  if (res.kind === "closed") throw new Error("Background browser closed the connection; retry with --no-server");
+  if (res.kind === "fail") throw new Error(res.message);
+
+  if (res.kind === "sessions") {
+    if (opts.search && !res.sessions.length && !opts.json) warn(`no recent chat matches "${opts.search}"`);
+    printSessions(res.sessions, opts);
+    log(opts, `done in ${Date.now() - t0}ms total`);
+    return 0;
+  }
+
+  if (res.kind === "transcript") {
+    printTranscript(res.turns, opts, res.url);
+    log(opts, `transcript: ${res.turns.length} messages`);
+    return 0;
+  }
+
+  const f = res.frame;
+  if (!opts.question) {
+    if (opts.json) console.log(JSON.stringify({ url: f.url }, null, 2));
+    else console.log(f.url);
+    return 0;
+  }
+  if (opts.json) {
+    console.log(
+      JSON.stringify(
+        {
+          ok: !f.error,
+          question: opts.question,
+          answer: f.answer,
+          error: !!f.error,
+          ms: Date.now() - t0,
+          chars: String(f.answer ?? "").length,
+          url: f.url,
+        },
+        null,
+        2
+      )
+    );
+  }
+  if (f.error) {
+    warn("provider returned an error message");
+    return 2;
+  }
+  log(opts, `done in ${Date.now() - t0}ms total`);
+  return 0;
+}
+
+async function serve(opts: Options): Promise<number> {
+  const t0 = Date.now();
+  const sockPath = socketPath(opts.profile);
+  mkdirSync(CACHE_DIR, { recursive: true, mode: 0o700 });
+
+  // Another daemon already serves this profile, or is starting up.
+  if (await canConnect(sockPath)) return 0;
+  if (!acquireDaemonLock(sockPath)) return 0;
+  try {
+    rmSync(sockPath, { force: true });
+  } catch {}
+
+  let context: any = null;
+  let page: any = null;
+  let server: any = null;
+  let idleTimer: any = null;
+  let busy = 0;
+  let ready: Promise<void> | null = null;
+  let signInChecked = false;
+  let dirty = false;
+  const startupLogs: string[] = [];
+  let queue: Promise<void> = Promise.resolve();
+
+  const shutdown = async (code: number) => {
+    if (idleTimer) clearTimeout(idleTimer);
+    try {
+      server?.stop(true);
+    } catch {}
+    try {
+      await context?.close();
+    } catch {}
+    try {
+      rmSync(sockPath, { force: true });
+    } catch {}
+    releaseDaemonLock(sockPath);
+    process.exit(code);
+  };
+
+  const armIdle = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    if (!opts.serverTimeoutMs) return;
+    idleTimer = setTimeout(() => {
+      // Never cut a live request; it re-arms when the request finishes.
+      if (busy > 0) return;
+      void shutdown(0);
+    }, opts.serverTimeoutMs);
+  };
+
+  /** Launch the browser only. Navigation happens per request, so the app is
+   *  never asked to submit while it is still switching between chats. */
+  const boot = async () => {
+    ensureProfile(opts);
+    startupLogs.push("launching firefox");
+    const { firefox } = await loadPlaywright(opts);
+    context = await launch(firefox, opts.profile, opts);
+    page = context.pages()[0] ?? (await context.newPage());
+    startupLogs.push(`browser ready in ${Date.now() - t0}ms`);
+  };
+
+  const ensureReady = async (send: (f: Frame) => void) => {
+    if (!ready) {
+      ready = boot();
+      ready.catch(() => {
+        ready = null;
+      });
+    }
+    await ready;
+    for (const msg of startupLogs.splice(0)) send({ t: "log", msg });
+  };
+
+  const checkSignedIn = async (ms: number) =>
+    page
+      .waitForSelector('a[href*="SignOutOptions"]', { state: "attached", timeout: ms })
+      .then(() => true)
+      .catch(() => false);
+
+  const onGemini = () => String(page.url()).startsWith(ORIGIN);
+
+  /** Signed-out cookies can go stale; re-seed from Firefox and reboot once. */
+  const ensureSignedIn = async (send: (f: Frame) => void, navigate: () => Promise<void>) => {
+    if (signInChecked) return;
+    signInChecked = true;
+    send({ t: "log", msg: "checking sign-in" });
+    if (await checkSignedIn(20_000)) return;
+    send({ t: "log", msg: "profile is signed out; reseeding from Firefox cookies" });
+    await context?.close().catch(() => {});
+    seedProfile(opts.profile, opts);
+    await boot();
+    await navigate();
+    if (!(await checkSignedIn(20_000))) {
+      send({ t: "log", msg: "still signed out; run gemini.ts --login" });
+    }
+  };
+
+  const handle = async (sock: any, req: any) => {
+    const send = (f: Frame) => {
+      try {
+        sock.write(JSON.stringify(f) + "\n");
+      } catch {}
+    };
+    busy++;
+    if (idleTimer) clearTimeout(idleTimer);
+
+    const reqOpts: Options = {
+      ...opts,
+      timeoutMs: Number(req.timeoutMs) || opts.timeoutMs,
+      logSink: (msg) => send({ t: "log", msg }),
+    };
+    log(reqOpts, `request: ${req.op}${req.transcript ? " (transcript)" : ""}`);
+    if (Number.isFinite(Number(req.idleMs)) && Number(req.idleMs) > 0) {
+      opts.serverTimeoutMs = Number(req.idleMs);
+    }
+
+    if (req.op === "status") {
+      // Answer without booting anything.
+      const signedIn = page ? await checkSignedIn(1_500) : false;
+      send({
+        t: "status",
+        info: {
+          pid: process.pid,
+          uptimeMs: Date.now() - t0,
+          idleMs: opts.serverTimeoutMs,
+          busy: Math.max(0, busy - 1),
+          booted: !!page,
+          url: page ? page.url() : null,
+          signedIn,
+        },
+      });
+      busy--;
+      if (busy === 0) armIdle();
+      return;
+    }
+
+    try {
+      await ensureReady(send);
+
+      if (req.op === "shutdown") {
+        send({ t: "bye" });
+        setTimeout(() => void shutdown(0), 30);
+        return;
+      }
+
+      if (req.op === "list" || req.op === "search") {
+        const nav = async () => {
+          if (!onGemini()) {
+            log(reqOpts, "opening gemini");
+            await page.goto(NEW_CHAT_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
+          }
+        };
+        await nav();
+        log(reqOpts, "waiting for composer");
+        if (!(await hasComposer(page))) throw await loginError(page);
+        await ensureSignedIn(send, nav);
+        log(reqOpts, "checking sign-in");
+        await requireSignIn(page);
+        log(reqOpts, "loading chat list");
+        let sessions = await loadSessionsResilient(page, reqOpts);
+        if (req.op === "search") {
+          const needle = String(req.search ?? "").toLowerCase();
+          sessions = sessions.filter((s) => s.title.toLowerCase().includes(needle));
+        }
+        send({ t: "sessions", sessions });
+        return;
+      }
+
+      if (req.op !== "ask") {
+        send({ t: "fail", message: `unknown op ${req.op}` });
+        return;
+      }
+
+      const nav = async () => {
+        if (dirty) {
+          // A previous request failed; start from a clean load.
+          dirty = false;
+          const target = req.session && directSessionUrl(req.session) ? directSessionUrl(req.session)! : NEW_CHAT_URL;
+          log(reqOpts, `resetting after a failed request (${target})`);
+          await page.goto(target, { waitUntil: "domcontentloaded", timeout: 60_000 });
+        }
+        await goToRequestedChat(page, req, reqOpts);
+        if (!(await hasComposer(page))) throw await loginError(page);
+      };
+      await nav();
+      if (req.session || req.last) await ensureSignedIn(send, nav);
+
+      if (req.transcript) {
+        log(reqOpts, "reading transcript");
+        const turns = await readTranscript(page);
+        send({ t: "transcript", turns, url: page.url() });
+        return;
+      }
+
+      if (!req.question) {
+        send({ t: "done", answer: "", url: page.url(), error: false, ms: Date.now() - t0 });
+        return;
+      }
+
+      const reqStart = Date.now();
+      const sink: Sink = {
+        push: (text) => send({ t: "text", v: text }),
+        finish: () => {},
+      };
+      const { answer, error, ms } = await askWithRetry(page, req.question, reqOpts, reqStart, sink);
+      send({ t: "done", answer, error, url: page.url(), ms });
+    } catch (err: any) {
+      dirty = true;
+      send({ t: "fail", message: err?.message ?? String(err) });
+    } finally {
+      busy--;
+      if (busy === 0) armIdle();
+    }
+  };
+
+  server = Bun.listen({
+    unix: sockPath,
+    socket: {
+      open() {},
+      data(sock: any, data: any) {
+        sock.__buf = (sock.__buf || "") + data.toString();
+        const i = sock.__buf.indexOf("\n");
+        if (i < 0) return;
+        const line = sock.__buf.slice(0, i);
+        sock.__buf = "";
+        let req: any;
+        try {
+          req = JSON.parse(line);
+        } catch {
+          return;
+        }
+        // One page, so requests must run one at a time.
+        queue = queue.then(() => handle(sock, req)).catch(() => {});
+      },
+      close() {},
+      error() {},
+    },
+  });
+  try {
+    chmodSync(sockPath, 0o600);
+  } catch {}
+
+  const bye = () => void shutdown(0);
+  process.on("SIGTERM", bye);
+  process.on("SIGINT", bye);
+  process.on("SIGHUP", bye);
+
+  armIdle();
+  // Keep the process alive until the idle timer or a shutdown request exits.
+  return await new Promise<number>(() => {});
+}
+
+async function main(): Promise<number> {
+  const t0 = Date.now();
+  const opts = parseArgs(process.argv.slice(2));
+  initColor(opts.color);
+
+  if (opts.login) opts.headed = true; // sign-in needs a real window
+  if (opts.serve) return serve(opts);
+  if (opts.stopServer) {
+    await stopServer(opts);
+    log(opts, "background browser stopped");
+    return 0;
+  }
+  if (opts.clearCache) {
+    let removed = 0;
+    for (const f of [SESSIONS_CACHE, `${SESSIONS_CACHE}.tmp`]) {
+      if (existsSync(f)) {
+        rmSync(f, { force: true });
+        removed++;
+      }
+    }
+    note(removed ? "cleared the cached chat list" : "no cached chat list to clear");
+    return 0;
+  }
+  if (opts.status) {
+    await showStatus(opts);
+    return 0;
+  }
+
+  // A visible window or a reseed needs the profile to itself.
+  if (opts.headed || opts.reseed) await stopServer(opts);
+
+  if (!opts.noServer && !opts.headed) {
+    if (opts.serverTimeoutMs > 0) await ensureServer(opts);
+    const viaServer = await runViaServer(opts, t0);
+    if (viaServer !== null) return viaServer;
+  }
+
+  return runDirect(opts, t0);
+}
+
+main()
+  .then((code) => process.exit(code))
+  .catch((err) => {
+    process.stderr.write(`${errorMessage(err?.message ?? String(err))}\n`);
+    process.exit(1);
+  });
