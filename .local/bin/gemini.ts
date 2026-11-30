@@ -350,7 +350,9 @@ function firefoxProfiles(): string[] {
 
 /** The Firefox profile to take Google cookies from: the first one signed in. */
 function cookieSource(): string {
-  const candidates = [process.env.GEMINI_COOKIE_SOURCE, ...firefoxProfiles(), MCP_PROFILE, LOGIN_PROFILE].filter(
+  // A session also open in a running browser goes stale here as soon as that
+  // browser rotates its cookies, so the dedicated --login profile comes first.
+  const candidates = [process.env.GEMINI_COOKIE_SOURCE, LOGIN_PROFILE, MCP_PROFILE, ...firefoxProfiles()].filter(
     (p): p is string => !!p && hasSession(p)
   );
   // Prefer a source that actually carries Google auth cookies; cookie volume
