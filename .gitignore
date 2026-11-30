@@ -6,3 +6,4 @@ package-lock.json
 .omc/
 .mcp.json
 .playwright-mcp/
+__pycache__/

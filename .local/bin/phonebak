@@ -1,0 +1,2215 @@
+#!/usr/bin/env python3
+"""phonebak - index, back up and clean up an Android phone over adb (no root).
+
+  phonebak index            snapshot files, apps and Firefox tabs into the index
+  phonebak backup           index, then mirror app/game data (not APKs) to the PC
+  phonebak summary          overview of the latest snapshot
+  phonebak files  [filters] list files (sizes, types) from the latest snapshot
+  phonebak apps   [filters] list apps and games
+  phonebak tabs             Firefox tabs of this phone (via Firefox Sync on this PC)
+  phonebak saves            per game: are its saves backed up, or out of adb's reach?
+  phonebak diff   [A] [B]   what appeared/disappeared between two snapshots
+  phonebak review [filters] go through files: keep (copy to PC) / archive (move to PC) / delete
+  phonebak review apps      go through apps: keep (APK+data to PC) / archive (same, then uninstall) / uninstall
+  phonebak apply            carry out the archive/delete/uninstall decisions
+  phonebak reinstall [pkg]  reinstall an app archived with its APK (no pkg: list them)
+  phonebak snapshots        list snapshots
+
+Everything lives in ~/Backups/phone/<model>/:
+  phonebak.db               SQLite index, one snapshot per `index`/`backup` run
+  index/<date>/*.tsv        the same snapshot as plain TSV files
+  appdata/<pkg>/external/   mirror of /sdcard/Android/data/<pkg> (caches skipped)
+  appdata/<pkg>/internal/   app-internal data, only from `backup --adb-backup`
+  appdata/<pkg>/exports/    backups the app saves itself (e.g. Mihon/Aniyomi .tachibk), every version
+  appdata/<pkg>/apk/<ver>/  full APK of apps kept (ctrl-k) or archived (ctrl-a) in `review apps`
+  saves/<path>              game saves found next to games in shared storage (RPG Maker, Flash .sol)
+  archive/<path>            files moved off the phone by `apply`
+                            supported videos are compressed to HEVC CRF 22 when smaller
+
+Run `phonebak <command> -h` for options.
+"""
+import argparse
+import datetime as dt
+import fcntl
+import getpass
+import hashlib
+import html
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+import zlib
+from fractions import Fraction
+from pathlib import Path
+
+ROOT = "/storage/emulated/0"
+BASE = Path.home() / "Backups" / "phone"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "phonebak"
+TMP_ON_PHONE = "/data/local/tmp/phonebak.list"
+
+# Trash folders (Samsung My Files/Gallery, desktop-style .Trash-1000, Android's .trashed-<time>-<name>):
+# never indexed, reviewed or backed up.
+TRASH = re.compile(r"/(\.Trash[^/]*|\.trashed-[^/]*|\.recycle[^/]*)(/|$)", re.I)
+
+# Backups that apps write to shared storage themselves (Mihon/Aniyomi/Tachiyomi forks: <pkg>_<date>.tachibk).
+# `backup` copies every version into appdata/<pkg>/exports/.
+EXPORT_FILES = re.compile(r"\.(tachibk|proto\.gz)$")
+
+# Game saves that live next to the game in shared storage (RPG Maker XP/VX/VX Ace/MV/MZ and 2000/2003
+# games run by JoiPlay, Flash .sol shared objects). `backup` mirrors them into saves/<same path>.
+SHARED_SAVES = re.compile(r"(?i)/(save\d*\.(rvdata2?|rxdata|lsd)|[^/]+\.(rpgsave|rmmzsave|sol))$")
+
+# App data that is regenerated or downloaded again, so not worth backing up.
+SKIP_DATA = re.compile(
+    r"/(cache|code_cache|Code Cache|GPUCache|il2cpp|UnityCache|UnityShaderCache|Unity|"
+    r"PhotoCache|shader_cache|ShaderCache|\.Trash[^/]*|tmp|temp|lib|logs?|"
+    r"app_webview/(?!Default/(Local Storage|IndexedDB|databases)/)[^/]+|no_backup|"
+    r"BrowserMetrics[^/]*|variations_seed[^/]*|files/(anime)?covers)/"
+    r"|\.log$|/_manifest$"
+)
+
+# ------------------------------------------------------------------ output
+TTY = sys.stdout.isatty()
+B, D, R, RED, GRN, YEL, CYN = (
+    ("\033[1m", "\033[2m", "\033[0m", "\033[31m", "\033[32m", "\033[33m", "\033[36m")
+    if TTY else ("",) * 7
+)
+
+
+def say(*a):
+    print(*a, flush=True)
+
+
+def ok(m):
+    say(f"  {GRN}✔{R} {m}")
+
+
+def warn(m):
+    say(f"  {YEL}!{R} {m}")
+
+
+def die(m):
+    print(f"  {RED}✘{R} {m}", file=sys.stderr)
+    sys.exit(1)
+
+
+def step(m):
+    say(f"\n{B}{CYN}▸{R} {B}{m}{R}")
+
+
+def human(n):
+    if n is None:
+        return "-"
+    n = float(n)
+    for u in ("B", "K", "M", "G", "T"):
+        if abs(n) < 1024 or u == "T":
+            return f"{n:.0f}{u}" if u == "B" else f"{n:.1f}{u}"
+        n /= 1024
+
+
+def parse_size(s):
+    m = re.fullmatch(r"\s*([\d.]+)\s*([kmgt]?)b?\s*", str(s).lower())
+    if not m:
+        raise argparse.ArgumentTypeError(f"bad size: {s} (e.g. 500k, 10M, 1G)")
+    return int(float(m[1]) * 1024 ** "_kmgt".index(m[2] or "_"))
+
+
+def table(rows, headers, right=()):
+    if not rows:
+        say(f"  {D}(none){R}")
+        return
+    rows = [[("" if c is None else str(c)) for c in r] for r in rows]
+    w = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(headers)]
+    say("  " + B + "  ".join(h.rjust(w[i]) if i in right else h.ljust(w[i]) for i, h in enumerate(headers)) + R)
+    for r in rows:
+        say("  " + "  ".join(c.rjust(w[i]) if i in right else c.ljust(w[i]) for i, c in enumerate(r)))
+
+
+def confirm(q):
+    if not sys.stdin.isatty():
+        return False
+    return input(f"  ? {q} [y/N] ").strip().lower().startswith("y")
+
+
+# ------------------------------------------------------------------ adb
+class AdbError(Exception):
+    pass
+
+
+def rel(path):
+    """Path relative to internal storage (only the leading prefix is removed)."""
+    return path.removeprefix(ROOT + "/")
+
+
+def safe_dest(base, relpath):
+    """base/relpath, or None if relpath is absolute or climbs out of base (e.g. a hostile tar name)."""
+    parts = [p for p in relpath.split("/") if p not in ("", ".")]
+    if not parts or ".." in parts:
+        return None
+    dest = base.joinpath(*parts)
+    return dest if dest.resolve().is_relative_to(base.resolve()) else None
+
+
+class Adb:
+    def __init__(self, serial):
+        self.serial = serial
+
+    def run(self, *args, timeout=None, check=False):
+        r = subprocess.run(["adb", "-s", self.serial, *args], capture_output=True, timeout=timeout)
+        if check and r.returncode:
+            die(f"adb {' '.join(args)} failed: {r.stderr.decode(errors='replace').strip()}")
+        return r
+
+    def out(self, script, binary=False, timeout=None):
+        data = self.run("exec-out", script, timeout=timeout).stdout
+        return data if binary else data.decode("utf-8", "replace")
+
+    def sh(self, script):
+        """(stdout, exit code) of a phone command. Raises AdbError when adb itself fails, so a dropped
+        connection is never mistaken for 'file not found'."""
+        r = self.run("exec-out", f"{script}\necho __rc=$?")
+        out = r.stdout.decode("utf-8", "replace")
+        m = re.search(r"__rc=(\d+)\s*$", out)
+        if r.returncode or not m:
+            raise AdbError("lost the connection to the phone: "
+                           + (r.stderr.decode(errors="replace").strip() or "no reply"))
+        return out[:m.start()], int(m[1])
+
+    def props(self):
+        p = {}
+        for line in self.out("getprop").splitlines():
+            m = re.match(r"\[(.+?)\]: \[(.*)\]", line)
+            if m:
+                p[m[1]] = m[2]
+        return p
+
+
+def adb_devices():
+    try:
+        out = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=20).stdout
+    except FileNotFoundError:
+        die("adb not found. Install Android platform-tools.")
+    return [tuple(l.split("\t")[:2]) for l in out.splitlines()[1:] if "\t" in l]
+
+
+def connect(serial=None):
+    serial = serial or os.environ.get("ANDROID_SERIAL")
+    if serial:
+        return Adb(serial)
+    devs = adb_devices()
+    ready = [s for s, st in devs if st == "device"]
+    if not ready:
+        if any(st == "unauthorized" for _, st in devs):
+            die("Phone is connected but not authorized: unlock it and accept the USB debugging prompt.")
+        die("No phone found. Connect it by USB with USB debugging on (Settings > Developer options).")
+    if len(ready) > 1:
+        # The same phone can be listed over USB and Wi-Fi; treat that as one.
+        ids = {s: Adb(s).out("getprop ro.serialno").strip() for s in ready}
+        if len(set(ids.values())) > 1:
+            die("Several phones connected: pick one with --serial (" + ", ".join(ready) + ")")
+        ready.sort(key=lambda s: ":" in s)  # prefer USB
+    return Adb(ready[0])
+
+
+# ------------------------------------------------------------------ store
+SCHEMA = """
+create table if not exists snapshots(id integer primary key, taken_at text, serial text, model text,
+  android text, sdk int);
+create table if not exists files(snap int, path text, size int, mtime int, kind text, mime text,
+  area text, owner text, width int, height int, duration_ms int, primary key(snap, path)) without rowid;
+create table if not exists apps(snap int, pkg text, label text, version text, version_code int,
+  installer text, sideloaded int, is_game int, target_sdk int, allow_backup int, first_install text,
+  last_update text, last_used text, apk_bytes int, data_bytes int, cache_bytes int, ext_bytes int,
+  apk_path text, engine text, renpy_sync int, primary key(snap, pkg)) without rowid;
+create table if not exists tabs(snap int, client text, title text, url text, last_used int);
+create table if not exists apk_meta(pkg text, version_code int, label text, is_game int, engine text,
+  primary key(pkg, version_code)) without rowid;
+create table if not exists unreadable(path text primary key, pkg text, seen_at text);
+create table if not exists decisions(target text primary key, type text, action text,
+  decided_at text, applied_at text, result text, size int, mtime int, serial text);
+create index if not exists files_kind on files(snap, kind);
+"""
+
+
+def safe_name(s):
+    return re.sub(r"[^\w.-]+", "_", s).strip("_") or "phone"
+
+
+def model_dir(model):
+    return BASE / safe_name(model)
+
+
+def open_db(mdir):
+    mdir.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(mdir / "phonebak.db")
+    db.executescript(SCHEMA)
+    for tbl, add in (("decisions", (("size", "int"), ("mtime", "int"), ("serial", "text"))),
+                     ("apps", (("engine", "text"), ("renpy_sync", "int"))), ("apk_meta", (("engine", "text"),))):
+        cols = {r[1] for r in db.execute(f"pragma table_info({tbl})")}
+        for c, t in add:
+            if c not in cols:
+                db.execute(f"alter table {tbl} add column {c} {t}")
+    (BASE / ".last-model").write_text(mdir.name)
+    return db
+
+
+def offline_dir(model=None):
+    """Model dir for commands that only read the index (no phone needed)."""
+    if model:
+        return model_dir(model)
+    env = os.environ.get("PHONEBAK_MODEL")
+    if env:
+        return BASE / env
+    last = BASE / ".last-model"
+    if last.exists():
+        return BASE / last.read_text().strip()
+    dirs = [p for p in BASE.glob("*/phonebak.db")]
+    if len(dirs) == 1:
+        return dirs[0].parent
+    die("No index yet. Connect the phone and run `phonebak index`.")
+
+
+def latest_snap(db, which=None):
+    if which:
+        row = db.execute("select id, taken_at, model from snapshots where id=?", (which,)).fetchone()
+    else:
+        row = db.execute("select id, taken_at, model from snapshots order by id desc limit 1").fetchone()
+    if not row:
+        die("No snapshot found. Run `phonebak index` with the phone connected.")
+    return row
+
+
+# ------------------------------------------------------------------ files
+KIND_BY_EXT = {
+    "image": "jpg jpeg png gif webp heic heif bmp dng raw svg avif",
+    "video": "mp4 mkv mov avi webm 3gp m4v ts",
+    "audio": "mp3 m4a aac flac ogg opus wav amr wma mid midi",
+    "document": "pdf doc docx xls xlsx ppt pptx odt ods odp txt md rtf csv epub mobi json xml html htm r rmd",
+    "archive": "zip rar 7z tar gz tgz xz bz2 zst",
+    "apk": "apk apks xapk apkm",
+}
+EXT_KIND = {e: k for k, exts in KIND_BY_EXT.items() for e in exts.split()}
+
+
+def classify(path, mime, m):
+    ext = path.rsplit(".", 1)[-1].lower() if "." in path.rsplit("/", 1)[-1] else ""
+    mime = mime or ""
+    if ext in ("apk", "apks", "xapk", "apkm"):
+        return "apk"
+    if mime.startswith("image/"):
+        kind = "image"
+    elif mime.startswith("video/"):
+        kind = "video"
+    elif mime.startswith("audio/"):
+        kind = "audio"
+    elif mime.startswith("text/") or "pdf" in mime or "document" in mime or "msword" in mime or "ms-" in mime:
+        kind = "document"
+    else:
+        kind = EXT_KIND.get(ext, "other")
+    if kind == "audio":
+        rel = path[len(ROOT) + 1:] if path.startswith(ROOT) else path
+        sound = any(m.get(k) == "1" for k in ("is_recording", "is_ringtone", "is_notification", "is_alarm"))
+        if rel.startswith(("Recordings/", "Ringtones/", "Notifications/", "Alarms/", "Sounds/")):
+            sound = True
+        kind = "sound" if sound or (m.get("is_music") == "0" and not rel.startswith("Music/")) else "music"
+    return kind
+
+
+def area_of(path):
+    rel = path[len(ROOT) + 1:] if path.startswith(ROOT + "/") else path
+    parts = rel.split("/")
+    if parts[0] == "Android" and len(parts) > 3 and parts[1] in ("data", "obb", "media"):
+        return "/".join(parts[:3]), parts[2]
+    if parts[0] == "Android" and len(parts) > 2:
+        return "/".join(parts[:2]), None  # e.g. Android/.Trash
+    if len(parts) == 1:
+        return "(top level)", None
+    return parts[0], None
+
+
+MS_COLS = ["_data", "_size", "mime_type", "date_modified", "width", "height", "duration"]
+AUDIO_COLS = ["_data", "is_music", "is_ringtone", "is_notification", "is_alarm", "is_recording"]
+
+
+def parse_content_rows(text, keys):
+    """Parse `content query` output: 'Row: N k1=v1, k2=v2, ...' (values may contain ', ')."""
+    rows, cur = [], None
+    for line in text.split("\n"):
+        if line.startswith("Row: "):
+            if cur is not None:
+                rows.append(cur)
+            cur = line[line.index(" ", 5) + 1:]
+        elif cur is not None:
+            cur += "\n" + line
+    if cur is not None:
+        rows.append(cur)
+    out = []
+    for s in rows:
+        rec, pos = {}, 0
+        for i, k in enumerate(keys):
+            if not s.startswith(k + "=", pos):
+                break
+            start = pos + len(k) + 1
+            end = s.find(f", {keys[i + 1]}=", start) if i + 1 < len(keys) else len(s)
+            if end < 0:
+                end = len(s)
+            v = s[start:end]
+            rec[k] = None if v == "NULL" else v
+            pos = end + 2
+        if "_data" in rec:
+            out.append(rec)
+    return out
+
+
+def content_query(adb, uri, cols):
+    txt = adb.out(f"content query --uri {uri} --projection " + ":".join(cols))
+    if txt.startswith("Row:") or "No result found" in txt:
+        return {r["_data"]: r for r in parse_content_rows(txt, cols)}
+    return None
+
+
+def media_store(adb, sdk):
+    """Type, size, dimensions and duration of every file MediaStore knows, plus audio flags."""
+    files = content_query(adb, "content://media/external/file", MS_COLS)
+    if files is None:
+        warn("MediaStore query failed; file types come from extensions only.")
+        return {}
+    cols = AUDIO_COLS if sdk >= 31 else AUDIO_COLS[:-1]  # is_recording is Android 12+
+    for path, flags in (content_query(adb, "content://media/external/audio/media", cols) or {}).items():
+        files.setdefault(path, {"_data": path}).update(flags)
+    return files
+
+
+def scan_files(adb, sdk):
+    # Android 11+ hides Android/data and Android/obb from listings of Android/, so name them explicitly.
+    # (-printf, not -exec stat: a stat batch that hits one unreadable file loses the whole batch.)
+    raw = adb.out(f"cd {ROOT} && find . ./Android/data ./Android/obb -type f -printf '%s %T@ %p\\n' 2>/dev/null")
+    found = {}
+    for line in raw.split("\n"):
+        parts = line.split(" ", 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[2].startswith("./"):
+            try:
+                mtime = int(float(parts[1]))
+            except ValueError:
+                mtime = 0
+            found[ROOT + parts[2][1:]] = (int(parts[0]), mtime)
+    ms = media_store(adb, sdk)
+    rows = []
+    for path in set(found) | set(ms):
+        if TRASH.search(path):
+            continue
+        m = ms.get(path, {})
+        size, mtime = found.get(path, (None, None))
+        if size is None:  # known only to MediaStore; folders there have no MIME type
+            if not m.get("_size") or not m.get("mime_type"):
+                continue
+            size, mtime = int(m["_size"]), int(m.get("date_modified") or 0)
+        area, owner = area_of(path)
+        num = lambda k: int(m[k]) if (m.get(k) or "").isdigit() else None
+        rows.append((path, size, mtime, classify(path, m.get("mime_type"), m), m.get("mime_type"),
+                     area, owner, num("width"), num("height"), num("duration")))
+    return rows
+
+
+# ------------------------------------------------------------------ apk parsing (labels, games)
+class StringPool:
+    def __init__(self, data, pos):
+        _, hsize, _, count, _, flags, sstart, _ = struct.unpack_from("<HHIIIIII", data, pos)
+        self.d, self.utf8 = data, bool(flags & 0x100)
+        self.offs = struct.unpack_from(f"<{count}I", data, pos + hsize)
+        self.base = pos + sstart
+
+    def get(self, i):
+        if i is None or i >= len(self.offs):
+            return None
+        d, p = self.d, self.base + self.offs[i]
+        if self.utf8:
+            p += 2 if d[p] & 0x80 else 1
+            n = d[p]
+            if n & 0x80:
+                n, p = ((n & 0x7F) << 8) | d[p + 1], p + 2
+            else:
+                p += 1
+            return bytes(d[p:p + n]).decode("utf-8", "replace")
+        n = struct.unpack_from("<H", d, p)[0]
+        p += 2
+        if n & 0x8000:
+            n = ((n & 0x7FFF) << 16) | struct.unpack_from("<H", d, p)[0]
+            p += 2
+        return bytes(d[p:p + 2 * n]).decode("utf-16-le", "replace")
+
+
+ATTR_LABEL, ATTR_IS_GAME, ATTR_APP_CATEGORY = 0x01010001, 0x010103F4, 0x01010545
+
+
+def manifest_app_attrs(data):
+    """Attributes of <application> in a binary AndroidManifest.xml: {resid|name: (type, data, raw)}."""
+    pos, strings, resmap = 8, None, ()
+    while pos + 8 <= len(data):
+        ctype, hsize, csize = struct.unpack_from("<HHI", data, pos)
+        if ctype == 0x0001:
+            strings = StringPool(data, pos)
+        elif ctype == 0x0180:
+            resmap = struct.unpack_from(f"<{(csize - hsize) // 4}I", data, pos + hsize)
+        elif ctype == 0x0102 and strings:
+            ext = pos + hsize
+            _, name, astart, asize, acount = struct.unpack_from("<IIHHH", data, ext)
+            if strings.get(name) == "application":
+                attrs = {}
+                for i in range(acount):
+                    a = ext + astart + i * asize
+                    _, aname, araw, _, _, vtype, vdata = struct.unpack_from("<IIIHBBI", data, a)
+                    key = resmap[aname] if aname < len(resmap) and resmap[aname] else strings.get(aname)
+                    attrs[key] = (vtype, vdata, strings.get(araw) if araw != 0xFFFFFFFF else None)
+                return attrs, strings
+        if csize <= 0:
+            break
+        pos += csize
+    return {}, strings
+
+
+def _entry_offset(data, p, hsize, flags, count, idx):
+    ostart = p + hsize
+    if flags & 0x01:  # sparse
+        for i in range(count):
+            ei, eo = struct.unpack_from("<HH", data, ostart + i * 4)
+            if ei == idx:
+                return eo * 4
+        return None
+    if idx >= count:
+        return None
+    if flags & 0x02:  # 16-bit offsets
+        o = struct.unpack_from("<H", data, ostart + idx * 2)[0]
+        return None if o == 0xFFFF else o * 4
+    o = struct.unpack_from("<I", data, ostart + idx * 4)[0]
+    return None if o == 0xFFFFFFFF else o
+
+
+def arsc_string(data, resid, depth=0):
+    """Resolve a string resource from resources.arsc, preferring the default then English config."""
+    if depth > 3:
+        return None
+    pkg_id, type_id, entry = resid >> 24, (resid >> 16) & 0xFF, resid & 0xFFFF
+    _, hsize, _, _ = struct.unpack_from("<HHII", data, 0)
+    pos, gstrings, found = hsize, None, []
+    while pos + 8 <= len(data):
+        ct, hs, cs = struct.unpack_from("<HHI", data, pos)
+        if ct == 0x0001 and gstrings is None:
+            gstrings = StringPool(data, pos)
+        elif ct == 0x0200 and struct.unpack_from("<I", data, pos + 8)[0] == pkg_id:
+            p, end = pos + hs, pos + cs
+            while p + 8 <= end:
+                t, h, c = struct.unpack_from("<HHI", data, p)
+                if t == 0x0201:
+                    tid, flags, _, count, estart = struct.unpack_from("<BBHII", data, p + 8)
+                    if tid == type_id:
+                        off = _entry_offset(data, p, h, flags, count, entry)
+                        if off is not None:
+                            e = p + estart + off
+                            esize, eflags = struct.unpack_from("<HH", data, e)
+                            if eflags & 0x08:  # compact entry
+                                vtype, vdata = eflags >> 8, struct.unpack_from("<I", data, e + 4)[0]
+                            elif not eflags & 0x01:
+                                _, _, vtype, vdata = struct.unpack_from("<HBBI", data, e + esize)
+                            else:
+                                vtype = None
+                            if vtype is not None:
+                                found.append((bytes(data[p + 28:p + 30]), vtype, vdata))
+                if c <= 0:
+                    break
+                p += c
+        if cs <= 0:
+            break
+        pos += cs
+    found.sort(key=lambda f: (f[0] != b"\0\0", f[0] != b"en"))
+    for _, vtype, vdata in found:
+        if vtype == 0x03 and gstrings:
+            return gstrings.get(vdata)
+        if vtype == 0x01:
+            return arsc_string(data, vdata, depth + 1)
+    return None
+
+
+ENGINES = [  # (engine, regex on APK entry names); first match wins
+    ("renpy", r"^assets/x-renpy|^assets/private\.mp3$|/librenpython\.so$"),
+    ("unity", r"/libunity\.so$|^assets/bin/Data/"),
+    ("godot", r"/libgodot_android\.so$|^assets/\.godot/|^assets/project\.binary$"),
+    ("rpgmaker", r"^assets/www/js/(rpg|rmmz)_core\.js$"),
+    ("gamemaker", r"/libyoyo\.so$"),
+    ("unreal", r"/libUE4\.so$|/libUnreal\.so$"),
+    ("html5", r"^assets/(www/)?index\.html$"),
+]
+
+
+def detect_engine(names):
+    for engine, pat in ENGINES:
+        rx = re.compile(pat)
+        if any(rx.search(n) for n in names):
+            return engine
+    return None
+
+
+def apk_info(fileobj):
+    """(label, is_game, engine) from an APK file object (local or remote)."""
+    with zipfile.ZipFile(fileobj) as z:
+        engine = detect_engine(z.namelist())
+        attrs, strings = manifest_app_attrs(z.read("AndroidManifest.xml"))
+
+        def val(rid, name):
+            return attrs.get(rid) or attrs.get(name)
+
+        is_game = 0
+        g = val(ATTR_IS_GAME, "isGame")
+        c = val(ATTR_APP_CATEGORY, "appCategory")
+        if (g and g[1]) or (c and c[1] == 0):
+            is_game = 1
+        label = None
+        lv = val(ATTR_LABEL, "label")
+        if lv:
+            vtype, vdata, raw = lv
+            if vtype == 0x03:
+                label = raw or (strings.get(vdata) if strings else None)
+            elif vtype == 0x01:
+                try:
+                    label = arsc_string(memoryview(z.read("resources.arsc")), vdata)
+                except KeyError:
+                    pass
+        return label, is_game or int(engine not in (None, "html5")), engine
+
+
+class RemoteFile(io.RawIOBase):
+    """Read-only, seekable view of a file on the phone, fetched in blocks with dd."""
+    BLK = 1 << 18
+
+    def __init__(self, adb, path, size):
+        self.adb, self.q, self.size, self.pos, self.cache = adb, shlex.quote(path), size, 0, {}
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, off, whence=0):
+        self.pos = off if whence == 0 else self.pos + off if whence == 1 else self.size + off
+        return self.pos
+
+    def _fetch(self, first, last):
+        missing = [i for i in range(first, last + 1) if i not in self.cache]
+        if missing:
+            a, b = missing[0], missing[-1]
+            data = self.adb.out(f"dd if={self.q} bs={self.BLK} skip={a} count={b - a + 1} 2>/dev/null",
+                                binary=True)
+            for i in range(a, b + 1):
+                self.cache[i] = data[(i - a) * self.BLK:(i - a + 1) * self.BLK]
+
+    def readinto(self, buf):
+        n = min(len(buf), self.size - self.pos)
+        if n <= 0:
+            return 0
+        first, last = self.pos // self.BLK, (self.pos + n - 1) // self.BLK
+        self._fetch(first, last)
+        chunk = b"".join(self.cache[i] for i in range(first, last + 1))
+        off = self.pos - first * self.BLK
+        data = chunk[off:off + n]
+        buf[:len(data)] = data
+        self.pos += len(data)
+        return len(data)
+
+
+# ------------------------------------------------------------------ apps
+def list_user_packages(adb):
+    pk = {}
+    for line in adb.out("pm list packages -3 -f -i -U --show-versioncode").splitlines():
+        m = re.match(r"package:(.+\.apk)=(\S+)", line)
+        if not m:
+            continue
+        vc = re.search(r"versionCode:(\d+)", line)
+        inst = re.search(r"installer=(\S+)", line)
+        pk[m[2]] = {"apk_path": m[1], "version_code": int(vc[1]) if vc else None,
+                    "installer": None if not inst or inst[1] == "null" else inst[1]}
+    return pk
+
+
+def package_details(adb, pkgs):
+    text = adb.out("dumpsys package packages")
+    blocks = re.split(r"\n  Package \[", text)
+    info = {}
+    for b in blocks[1:]:
+        pkg = b[:b.index("]")]
+        if pkg not in pkgs:
+            continue
+        g = lambda pat: (re.search(pat, b) or [None, None])[1]
+        flags = g(r"\n\s+flags=\[([^\]]*)\]") or ""
+        info[pkg] = {
+            "version": (g(r"versionName=([^\n]+)") or "").strip() or None,
+            "target_sdk": int(g(r"targetSdk=(\d+)") or 0),
+            "allow_backup": int("ALLOW_BACKUP" in flags),
+            "first_install": g(r"firstInstallTime=([\d-]+ [\d:]+)"),
+            "last_update": g(r"lastUpdateTime=([\d-]+ [\d:]+)"),
+            "stopped": g(r"User 0:.*?stopped=(\w+)") == "true",
+            "enabled": int(g(r"User 0:.*?enabled=(\d)") or 0),
+        }
+    return info
+
+
+def disk_stats(adb):
+    txt = adb.out("dumpsys diskstats")
+    get = lambda k: json.loads((re.search(rf"{k}: (\[.*?\])", txt) or [None, "[]"])[1])
+    names, apk, data, cache = (get("Package Names"), get("App Sizes"), get("App Data Sizes"),
+                               get("Cache Sizes"))
+    return {n: (apk[i] if i < len(apk) else None, data[i] if i < len(data) else None,
+                cache[i] if i < len(cache) else None) for i, n in enumerate(names)}
+
+
+def last_used(adb):
+    used = {}
+    for pkg, t in re.findall(r'package=(\S+)[^\n]*?lastTimeUsed="([^"]+)"', adb.out("dumpsys usagestats")):
+        if t >= "1971" and t > used.get(pkg, ""):
+            used[pkg] = t
+    return used
+
+
+STORES = {"com.android.vending", "com.sec.android.app.samsungapps", "com.amazon.venezia",
+          "org.fdroid.fdroid", "com.aurora.store", "com.huawei.appmarket"}
+
+
+def scan_apps(adb, db, ext_bytes):
+    pkgs = list_user_packages(adb)
+    det = package_details(adb, set(pkgs))
+    sizes = disk_stats(adb)
+    used = last_used(adb)
+    rows, todo = [], []
+    for pkg, p in pkgs.items():
+        # engine NULL = cached before engine detection existed, re-read once ("" = no known engine)
+        meta = db.execute("select engine from apk_meta where pkg=? and version_code=?",
+                          (pkg, p["version_code"])).fetchone()
+        if not meta or meta[0] is None:
+            todo.append((pkg, p))
+    for i, (pkg, p) in enumerate(todo, 1):
+        if sys.stderr.isatty():
+            print(f"\r  reading app names {i}/{len(todo)} ", end="", flush=True, file=sys.stderr)
+        try:
+            size = int(adb.out(f"stat -c %s {shlex.quote(p['apk_path'])}").strip() or 0)
+            label, game, engine = apk_info(io.BufferedReader(RemoteFile(adb, p["apk_path"], size), RemoteFile.BLK))
+        except (zipfile.BadZipFile, KeyError, struct.error, ValueError, IndexError):
+            label, game, engine = None, 0, None  # unreadable APK: remember that, it won't change for this version
+        except Exception:
+            continue  # transient (adb hiccup): retry next run
+        db.execute("insert or replace into apk_meta(pkg, version_code, label, is_game, engine) values(?,?,?,?,?)",
+                   (pkg, p["version_code"], label, game, engine or ""))  # "" = checked, no known engine
+    if todo and sys.stderr.isatty():
+        print(file=sys.stderr)
+    # Ren'Py 8.1+/7.6+ games (with Ren'Py Sync) create files/saves/sync
+    sync = set(adb.out(f"cd {ROOT}/Android/data && for d in */files/saves/sync; do "
+                       '[ -d "$d" ] && echo "${d%%/*}"; done').split())
+    for pkg, p in pkgs.items():
+        label, game, engine = db.execute("select label, is_game, engine from apk_meta where pkg=? and version_code=?",
+                                         (pkg, p["version_code"])).fetchone() or (None, 0, None)
+        d = det.get(pkg, {})
+        apk_b, data_b, cache_b = sizes.get(pkg, (None, None, None))
+        inst = p["installer"]
+        rows.append((pkg, label, d.get("version"), p["version_code"], inst, int(inst not in STORES), game,
+                     d.get("target_sdk"), d.get("allow_backup"), d.get("first_install"),
+                     d.get("last_update"), used.get(pkg), apk_b, data_b, cache_b, ext_bytes.get(pkg, 0),
+                     p["apk_path"], engine or None, int(engine == "renpy" and pkg in sync)))
+    return rows, det
+
+
+# ------------------------------------------------------------------ firefox tabs
+def firefox_profiles():
+    base = Path.home() / ".mozilla" / "firefox"
+    seen, out = set(), []
+    for ini in ("installs.ini", "profiles.ini"):
+        f = base / ini
+        if f.exists():
+            for m in re.finditer(r"^Default=(.+)$", f.read_text(errors="replace"), re.M):
+                if m[1] not in seen and m[1] != "1" and (base / m[1]).is_dir():
+                    seen.add(m[1])
+                    out.append(base / m[1])
+    return out
+
+
+def firefox_tabs(model):
+    """Tabs of Firefox clients whose name mentions this phone's model, from desktop sync data."""
+    for prof in firefox_profiles():
+        src = prof / "synced-tabs.db"
+        if not src.exists():
+            continue
+        with tempfile.TemporaryDirectory() as td:
+            for suffix in ("", "-wal"):
+                if Path(str(src) + suffix).exists():
+                    shutil.copy2(str(src) + suffix, Path(td) / ("synced-tabs.db" + suffix))
+            con = sqlite3.connect(Path(td) / "synced-tabs.db")
+            recs = con.execute("select record, last_modified from tabs").fetchall()
+            con.close()
+        clients, out = [], []
+        for rec, mod in recs:
+            r = json.loads(rec)
+            name = r.get("clientName", "?")
+            clients.append(name)
+            if model.lower() in name.lower():
+                for t in r.get("tabs", []):
+                    url = (t.get("urlHistory") or [""])[0]
+                    out.append((name, t.get("title"), url, t.get("lastUsed")))
+        return out, clients, prof
+    return [], [], None
+
+
+# ------------------------------------------------------------------ index
+def do_index(adb, quiet=False):
+    props = adb.props()
+    model = props.get("ro.product.model", "phone")
+    sdk = int(props.get("ro.build.version.sdk", "0") or 0)
+    mdir = model_dir(model)
+    db = open_db(mdir)
+    step(f"Indexing {props.get('ro.product.manufacturer', '')} {model} (Android "
+         f"{props.get('ro.build.version.release', '?')})")
+    now = dt.datetime.now().replace(microsecond=0)
+    cur = db.execute("insert into snapshots(taken_at, serial, model, android, sdk) values(?,?,?,?,?)",
+                     (now.isoformat(" "), props.get("ro.serialno", adb.serial), model,
+                      props.get("ro.build.version.release"), sdk))
+    snap = cur.lastrowid
+
+    files = scan_files(adb, sdk)
+    db.executemany("insert or replace into files values(?,?,?,?,?,?,?,?,?,?,?)", [(snap, *f) for f in files])
+    ok(f"{len(files)} files, {human(sum(f[1] for f in files))}")
+
+    ext = {}
+    for f in files:
+        if f[6] and f[5].startswith(("Android/data/", "Android/obb/")):
+            ext[f[6]] = ext.get(f[6], 0) + f[1]
+    apps, det = scan_apps(adb, db, ext)
+    db.executemany("insert into apps values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [(snap, *a) for a in apps])
+    ok(f"{len(apps)} apps ({sum(a[6] for a in apps)} games)")
+
+    tabs, clients, prof = firefox_tabs(model)
+    db.executemany("insert into tabs values(?,?,?,?,?)", [(snap, *t) for t in tabs])
+    if tabs:
+        ok(f"{len(tabs)} Firefox tabs (from Firefox Sync, profile {prof.name})")
+    elif clients:
+        warn(f"No synced Firefox client matches {model}; clients: {', '.join(clients)}")
+    db.commit()
+    export_tsv(db, snap, mdir, now)
+    if not quiet:
+        ok(f"Snapshot #{snap} saved in {mdir}")
+    return db, snap, mdir, apps, det
+
+
+def export_tsv(db, snap, mdir, when):
+    d = mdir / "index" / f"{when:%Y-%m-%d_%H%M%S}_snap{snap}"
+    d.mkdir(parents=True, exist_ok=True)
+    for tbl in ("files", "apps", "tabs"):
+        cur = db.execute(f"select * from {tbl} where snap=?", (snap,))
+        cols = [c[0] for c in cur.description][1:]
+        with open(d / f"{tbl}.tsv", "w") as fh:
+            fh.write("\t".join(cols) + "\n")
+            for r in cur:
+                fh.write("\t".join("" if v is None else str(v).replace("\t", " ").replace("\n", " ")
+                                   for v in r[1:]) + "\n")
+
+
+# ------------------------------------------------------------------ backup
+def tar_pull(adb, rels, dest_for):
+    """Copy files (paths relative to internal storage) from the phone in one tar stream.
+
+    Each file is written to <name>.part and renamed only when complete, so an interrupted copy never
+    damages the previous backup. dest_for(tar member name) returns the destination or None to skip.
+    Returns the set of member names copied; raises AdbError if the stream broke off."""
+    if not rels:
+        return set()
+    with tempfile.NamedTemporaryFile("w", delete=False) as fh:
+        fh.write("\n".join(rels) + "\n")
+    try:
+        adb.run("push", fh.name, TMP_ON_PHONE, check=True)
+    finally:
+        os.unlink(fh.name)
+    proc = subprocess.Popen(["adb", "-s", adb.serial, "exec-out",
+                             f"cd {ROOT} && tar -cf - -T {TMP_ON_PHONE} 2>/dev/null"], stdout=subprocess.PIPE)
+    got = set()
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+            for m in tf:
+                dest = dest_for(m.name) if m.isfile() else None
+                if dest is None:
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                part = dest.with_name(dest.name + ".part")
+                with tf.extractfile(m) as src, open(part, "wb") as out:
+                    shutil.copyfileobj(src, out)
+                if part.stat().st_size != m.size:
+                    part.unlink()
+                    continue
+                os.utime(part, (m.mtime, m.mtime))
+                os.replace(part, dest)
+                got.add(m.name)
+    except (tarfile.TarError, OSError) as e:
+        raise AdbError(f"copy from the phone broke off: {e}")
+    finally:
+        proc.stdout.close()
+        proc.wait()
+        adb.out(f"rm -f {TMP_ON_PHONE}")
+    return got
+
+
+def report_unreadable(db, missing):
+    """Files adb's shell user may not read (an app made them private to itself); only root gets them."""
+    per = {}
+    for r in missing:
+        pkg = r.split("/")[2]
+        per[pkg] = per.get(pkg, 0) + 1
+    names = dict(db.execute("select pkg, coalesce(label, pkg) from apps")) if db else {}
+    warn(f"{len(missing)} files are private to their app, adb can't read them (needs root): "
+         + ", ".join(f"{names.get(k, k)} ({n})" for k, n in sorted(per.items(), key=lambda x: -x[1])))
+
+
+def unchanged(dest, size, mtime):
+    try:
+        st = dest.stat()
+        return st.st_size == size and int(st.st_mtime) == mtime
+    except FileNotFoundError:
+        return False
+
+
+def appdata_dest(mdir, name, sub=None):
+    """Destination for tar member Android/<data|obb|media>/<pkg>/<rest>."""
+    parts = name.split("/", 3)
+    if len(parts) < 4 or parts[0] != "Android" or not re.fullmatch(r"[\w.]+", parts[2]):
+        return None
+    kind = sub or {"data": "external", "obb": "obb", "media": "media"}.get(parts[1])
+    return safe_dest(mdir / "appdata" / parts[2] / kind, parts[3]) if kind else None
+
+
+def mirror_external(adb, db, snap, mdir, max_file):
+    """Copy changed files of Android/data/<pkg> into appdata/<pkg>/external/, using the fresh snapshot."""
+    rows = db.execute("select path, size, mtime from files where snap=? and area like 'Android/data/%'",
+                      (snap,)).fetchall()
+    want, skipped, skipped_bytes = [], 0, 0
+    for path, size, mtime in rows:
+        r = rel(path)
+        if SKIP_DATA.search("/" + r) or size > max_file:
+            skipped += 1
+            skipped_bytes += size
+            continue
+        dest = appdata_dest(mdir, r)
+        if dest and not unchanged(dest, size, mtime):
+            want.append(r)
+    got = tar_pull(adb, want, lambda name: appdata_dest(mdir, name))
+    missing = [r for r in want if r not in got]
+    now = dt.datetime.now().replace(microsecond=0).isoformat(" ")
+    db.execute("delete from unreadable")  # every backup re-checks all of Android/data
+    db.executemany("insert or replace into unreadable values(?,?,?)",
+                   [(ROOT + "/" + r, r.split("/")[2], now) for r in missing])
+    db.commit()
+    if not want or len(got) == 0 and missing:
+        ok("App data: nothing new to copy")
+    else:
+        ok(f"App data: {len(got)} new/changed files copied")
+    if missing:
+        report_unreadable(db, missing)
+    if skipped:
+        say(f"    {D}skipped {skipped} cache/engine/large files ({human(skipped_bytes)}){R}")
+
+
+def copy_shared_saves(adb, db, snap, mdir):
+    """Mirror game save files found in shared storage (SHARED_SAVES) into saves/<path>. Never deletes."""
+    want, dests = [], {}
+    for path, size, mtime in db.execute("select path, size, mtime from files where snap=?", (snap,)):
+        r = rel(path)
+        if r.startswith("Android/") or not SHARED_SAVES.search("/" + r):
+            continue
+        dest = safe_dest(mdir / "saves", r)
+        if dest and not unchanged(dest, size, mtime):
+            want.append(r)
+            dests[r] = dest
+    got = tar_pull(adb, want, dests.get)
+    games = sorted({r.rsplit("/", 1)[0] for r in got})
+    if got:
+        ok(f"Game saves in shared storage: {len(got)} new/changed ({', '.join(g.rsplit('/', 1)[-1] for g in games)})")
+    elif not want:
+        ok("Game saves in shared storage: nothing new")
+    if len(got) < len(want):
+        warn(f"Game saves: {len(want) - len(got)} could not be read")
+
+
+def copy_exports(adb, db, snap, mdir):
+    """Copy new app-made backup files (EXPORT_FILES) into appdata/<pkg>/exports/, keeping every version."""
+    pkgs = {r[0] for r in db.execute("select pkg from apps where snap=?", (snap,))}
+    want, dests = [], {}
+    for path, size, mtime in db.execute("select path, size, mtime from files where snap=?", (snap,)):
+        if not EXPORT_FILES.search(path) or rel(path).startswith("Android/data/"):
+            continue
+        name = path.rsplit("/", 1)[1]
+        m = re.match(r"([\w.]+?)_\d{4}-", name)
+        pkg = m[1] if m and m[1] in pkgs else "_other"
+        dest = safe_dest(mdir / "appdata" / pkg / "exports", name)
+        if dest and not unchanged(dest, size, mtime):
+            want.append(rel(path))
+            dests[rel(path)] = dest
+    got = tar_pull(adb, want, dests.get)
+    owners = sorted({d.parts[-3] for r, d in dests.items() if r in got})
+    if got:
+        ok(f"App backups: {len(got)} new file(s) copied ({', '.join(owners)})")
+    elif not want:
+        ok("App backups: nothing new")
+    if len(got) < len(want):
+        warn(f"App backups: {len(want) - len(got)} could not be read")
+
+
+def save_apk(adb, db, mdir, pkg):
+    """Copy every APK of pkg (base + splits) to appdata/<pkg>/apk/<version>/, verified by sha256."""
+    out, rc = adb.sh(f"pm path {shlex.quote(pkg)}")
+    paths = [l[len("package:"):].strip() for l in out.split("\n") if l.startswith("package:")]
+    if rc or not paths:
+        warn(f"{pkg}: no APK found")
+        return None
+    row = db.execute("select version, version_code from apps where pkg=? order by snap desc limit 1", (pkg,)).fetchone()
+    ver = safe_name(f"{row[0]}_{row[1]}") if row else "unknown"
+    vdir = mdir / "appdata" / pkg / "apk" / ver
+    vdir.mkdir(parents=True, exist_ok=True)
+    for path in paths:
+        dest = vdir / safe_name(path.rsplit("/", 1)[1])
+        rhash = remote_sha256(adb, path)
+        if dest.exists() and rhash and local_sha256(dest) == rhash:
+            continue
+        part = dest.with_name(dest.name + ".part")
+        adb.run("pull", path, str(part))
+        if not rhash or not part.exists() or local_sha256(part) != rhash:
+            part.unlink(missing_ok=True)
+            warn(f"{pkg}: copying {path.rsplit('/', 1)[1]} failed")
+            return None
+        os.replace(part, dest)
+    return vdir
+
+
+# Ren'Py on Android also loads scripts from Android/data/<pkg>/files/game/, which adb may write to. This one makes
+# the game copy its own (app-private) saves into files/phonebak-export/ with readable permissions.
+RENPY_EXPORT = r"""# Added by phonebak: copies this game's saves to files/phonebak-export so adb can back them up.
+init 999 python:
+    def _phonebak_export():
+        import os, shutil
+        src = config.savedir
+        dst = os.path.join(os.path.dirname(os.path.normpath(src)), "phonebak-export")
+        if not os.path.isdir(dst):
+            os.makedirs(dst)
+        n = 0
+        for name in os.listdir(src):
+            p = os.path.join(src, name)
+            if os.path.isfile(p):
+                shutil.copy2(p, os.path.join(dst, name))
+                os.chmod(os.path.join(dst, name), 0o644)
+                n += 1
+        with open(os.path.join(dst, ".done"), "w") as f:
+            f.write("%d %s\n" % (n, src))
+        os.chmod(os.path.join(dst, ".done"), 0o644)
+    try:
+        _phonebak_export()
+    except Exception as e:
+        try:
+            import os
+            with open(os.path.join(os.path.dirname(os.path.normpath(config.savedir)), "phonebak-export.err"), "w") as f:
+                f.write(repr(e))
+        except Exception:
+            pass
+"""
+
+
+def check_renpy_script():
+    """Syntax-check the python block of RENPY_EXPORT here, before any game sees it."""
+    body = RENPY_EXPORT.split("init 999 python:\n", 1)[1]
+    compile("\n".join(l[4:] for l in body.split("\n")), "zz_phonebak_export.rpy", "exec")
+
+
+def renpy_export(adb, db, snap, mdir, only=None):
+    """Have Ren'Py games whose saves adb can't read export them themselves; copy into the normal mirror.
+    Stops at the first game that reports an error, after cleaning up."""
+    check_renpy_script()
+    pkgs = [r for r in db.execute(
+        "select a.pkg, coalesce(a.label, a.pkg) from apps a where a.snap=? and a.engine='renpy' and exists "
+        "(select 1 from unreadable u where u.pkg=a.pkg)", (snap,))]
+    if only:
+        pkgs = [x for x in pkgs if x[0] in only]
+    if not pkgs:
+        ok("Ren'Py: no game has saves adb can't read")
+        return
+    say(f"  Opening {len(pkgs)} Ren'Py game(s) briefly so they hand over their saves (don't touch the phone)…")
+    with tempfile.NamedTemporaryFile("w", suffix=".rpy", delete=False) as fh:
+        fh.write(RENPY_EXPORT)
+    try:
+        for pkg, label in pkgs:
+            base = f"{ROOT}/Android/data/{pkg}/files"
+            had_game_dir = adb.sh(f"[ -d {base}/game ]")[1] == 0
+            adb.sh(f"rm -rf {base}/phonebak-export {base}/phonebak-export.err; mkdir -p {base}/game")
+            adb.run("push", fh.name, f"{base}/game/zz_phonebak_export.rpy", check=True)
+            adb.sh(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
+            state = "timeout"
+            for _ in range(45):
+                if adb.sh(f"[ -e {base}/phonebak-export/.done ]")[1] == 0:
+                    state = "done"
+                    break
+                if adb.sh(f"[ -e {base}/phonebak-export.err ]")[1] == 0:
+                    state = "error: " + adb.sh(f"cat {base}/phonebak-export.err")[0].strip()
+                    break
+                if adb.sh(f"grep -q zz_phonebak {base}/errors.txt")[1] == 0:  # Ren'Py rejected the script
+                    state = "error: " + adb.sh(f"grep -m1 -A1 zz_phonebak {base}/errors.txt")[0].strip()
+                    adb.sh(f"rm -f {base}/errors.txt")
+                    break
+                subprocess.run(["sleep", "2"])
+            adb.sh(f"am force-stop {pkg}")
+            got = set()
+            if state == "done":
+                out, _ = adb.sh(f"cd {ROOT} && find Android/data/{pkg}/files/phonebak-export -type f ! -name .done")
+                want = [l for l in out.split("\n") if l]
+                got = tar_pull(adb, want, lambda name, pkg=pkg: safe_dest(
+                    mdir / "appdata" / pkg / "external" / "files" / "saves", name.rsplit("/", 1)[1]))
+                state = "done" if len(got) == len(want) else f"copied {len(got)} of {len(want)}"
+            cleanup = f"rm -rf {base}/phonebak-export {base}/phonebak-export.err {base}/game/zz_phonebak_export.rpy*"
+            adb.sh(cleanup + ("" if had_game_dir else f"; rmdir {base}/game 2>/dev/null"))
+            (ok if state == "done" else warn)(f"{label}: {len(got)} save file(s)" if state == "done" else f"{label}: {state}")
+            if state.startswith("error"):
+                warn("Stopped: not opening the other games. Their saves were not touched.")
+                break
+    finally:
+        os.unlink(fh.name)
+
+
+def backup_before_uninstall(adb, mdir, pkg, uninstalling=True):
+    """Copy everything an uninstall would erase from shared storage (Android/data, obb, media of pkg),
+    listed fresh from the phone. True only if every file arrived."""
+    out, _ = adb.sh(f"cd {ROOT} && find ./Android/data/{pkg} ./Android/obb/{pkg} ./Android/media/{pkg} "
+                    f"-type f -printf '%s %T@ %p\\n' 2>/dev/null")
+    want = []
+    for line in out.split("\n"):
+        parts = line.split(" ", 2)
+        if len(parts) != 3 or not parts[0].isdigit():
+            continue
+        r = parts[2][2:]
+        if r.startswith("Android/data/") and SKIP_DATA.search("/" + r):
+            continue  # caches: regenerated by the app
+        dest = appdata_dest(mdir, r)
+        if dest and not unchanged(dest, int(parts[0]), int(float(parts[1]))):
+            want.append(r)
+    got = tar_pull(adb, want, lambda name: appdata_dest(mdir, name))
+    missing = [r for r in want if r not in got]
+    if missing:
+        report_unreadable(None, missing)
+        if uninstalling:
+            warn(f"{pkg} not uninstalled so those files aren't lost; uninstall it on the phone if you don't need them")
+        return False
+    return True
+
+
+def decrypt_ab(path, password):
+    with open(path, "rb") as f:
+        rl = lambda: f.readline().rstrip(b"\n")
+        if rl() != b"ANDROID BACKUP":
+            raise ValueError("not an Android backup file")
+        rl()
+        comp, enc = int(rl()), rl()
+        if enc == b"AES-256":
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+            usalt, _, rounds = bytes.fromhex(rl().decode()), rl(), int(rl())
+            uiv, blob = bytes.fromhex(rl().decode()), bytes.fromhex(rl().decode())
+            key = hashlib.pbkdf2_hmac("sha1", password.encode(), usalt, rounds, 32)
+            d = Cipher(algorithms.AES(key), modes.CBC(uiv)).decryptor()
+            b = d.update(blob) + d.finalize()
+            b = b[:-b[-1]]
+            iv, mk = b[1:1 + b[0]], b[2 + b[0]:2 + b[0] + b[1 + b[0]]]
+            d = Cipher(algorithms.AES(mk), modes.CBC(iv)).decryptor()
+            data = d.update(f.read()) + d.finalize()
+            data = data[:-data[-1]]
+        else:
+            data = f.read()
+    return zlib.decompress(data) if comp else data
+
+
+def adb_backup_internal(adb, mdir, apps, det, max_file):
+    """Semi-automatic: Android asks for confirmation (and a password) on the phone."""
+    elig = [a[0] for a in apps if a[8] and (a[7] or 99) <= 30]
+    if not elig:
+        ok("adb backup: no app allows it on this Android version (needs allowBackup and target SDK ≤ 30)")
+        return
+    say(f"  adb backup can save internal data of {len(elig)} apps: {', '.join(elig)}")
+    for pkg in elig:  # Android skips apps that are asleep or force-stopped
+        d = det.get(pkg, {})
+        if d.get("stopped") or d.get("enabled") == 4:
+            adb.out(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; sleep 3; "
+                    "input keyevent HOME")
+    pw = getpass.getpass("  ? Password to type on the phone for this backup (phone requires one if encrypted): ")
+    with tempfile.TemporaryDirectory() as td:
+        ab = Path(td) / "b.ab"
+        say(f"  {B}On the phone:{R} type the same password and tap {B}Back up my data{R}.")
+        subprocess.run(["adb", "-s", adb.serial, "backup", "-f", str(ab), "-noapk", "-noobb", "-noshared", *elig],
+                       capture_output=True)
+        try:
+            data = decrypt_ab(ab, pw)
+        except Exception as e:
+            warn(f"adb backup produced nothing usable ({e}). Was it confirmed on the phone?")
+            return
+    n, per = 0, {}
+    with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+        for m in tf:
+            parts = m.name.split("/", 2)  # apps/<pkg>/<rest>
+            if not m.isfile() or len(parts) < 3 or m.size > max_file or not re.fullmatch(r"[\w.]+", parts[1]):
+                continue
+            if SKIP_DATA.search("/" + parts[2]):
+                continue
+            dest = safe_dest(mdir / "appdata" / parts[1] / "internal", parts[2])
+            if dest is None:
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            part = dest.with_name(dest.name + ".part")
+            with tf.extractfile(m) as src, open(part, "wb") as out:
+                shutil.copyfileobj(src, out)
+            os.replace(part, dest)
+            n += 1
+            per[parts[1]] = per.get(parts[1], 0) + 1
+    ok(f"adb backup: {n} files from {len(per)} apps saved under appdata/<pkg>/internal/")
+
+
+def cmd_backup(a):
+    adb = connect(a.serial)
+    db, snap, mdir, apps, det = do_index(adb, quiet=True)
+    step("Backing up app data (not APKs)")
+    mirror_external(adb, db, snap, mdir, a.max_file)
+    copy_exports(adb, db, snap, mdir)
+    copy_shared_saves(adb, db, snap, mdir)
+    if a.renpy:
+        renpy_export(adb, db, snap, mdir, a.only)
+    if a.adb_backup:
+        adb_backup_internal(adb, mdir, apps, det, a.max_file)
+    saved = {p.name for p in (mdir / "appdata").glob("*") if any(p.rglob("*"))} if (mdir / "appdata").exists() else set()
+    nodata = sorted(((x[13] or 0, x[1] or x[0]) for x in apps if x[0] not in saved and (x[13] or 0) > 1 << 20),
+                    reverse=True)
+    if nodata:
+        say(f"\n  {B}{len(nodata)} apps keep >1M of data where adb can't reach it{R} {D}(use the app's own "
+            f"export, its cloud sync, or root):{R}")
+        say("  " + ", ".join(f"{n} ({human(b)})" for b, n in nodata))
+    ok(f"Done: snapshot #{snap}, data in {mdir / 'appdata'}")
+
+
+# ------------------------------------------------------------------ reports
+def cmd_index(a):
+    do_index(connect(a.serial))
+
+
+def cmd_snapshots(a):
+    db = open_db(offline_dir(a.model))
+    rows = db.execute("""select s.id, s.taken_at, s.android, count(f.path), sum(f.size),
+                         (select count(*) from apps where snap=s.id)
+                         from snapshots s left join files f on f.snap=s.id group by s.id order by s.id""").fetchall()
+    table([(r[0], r[1], r[2], r[3], human(r[4]), r[5]) for r in rows],
+          ["#", "taken", "android", "files", "size", "apps"], right=(0, 3, 4, 5))
+
+
+def cmd_summary(a):
+    db = open_db(offline_dir(a.model))
+    snap, taken, model = latest_snap(db, a.snapshot)
+    say(f"{B}{model}{R} - snapshot #{snap}, {taken}")
+    step("Files by type")
+    rows = db.execute("select kind, count(*), sum(size) from files where snap=? group by kind order by 3 desc",
+                      (snap,)).fetchall()
+    table([(k, n, human(s)) for k, n, s in rows], ["type", "files", "size"], right=(1, 2))
+    step("Biggest folders")
+    rows = db.execute("select area, count(*), sum(size) from files where snap=? group by area order by 3 desc limit 15",
+                      (snap,)).fetchall()
+    table([(k, n, human(s)) for k, n, s in rows], ["folder", "files", "size"], right=(1, 2))
+    step("Biggest files")
+    rows = db.execute("select size, kind, path from files where snap=? order by size desc limit 15", (snap,)).fetchall()
+    table([(human(s), k, rel(p)) for s, k, p in rows], ["size", "type", "path"], right=(0,))
+    step("Apps")
+    n, games, side = db.execute("select count(*), sum(is_game), sum(sideloaded) from apps where snap=?",
+                                (snap,)).fetchone()
+    say(f"  {n} user apps, {games or 0} games, {side or 0} not from an app store")
+    rows = db.execute("""select coalesce(label, pkg), is_game, coalesce(apk_bytes,0)+coalesce(data_bytes,0)+ext_bytes t,
+                         last_used from apps where snap=? order by t desc limit 10""", (snap,)).fetchall()
+    table([(l, "game" if g else "app", human(t), u or "never/unknown") for l, g, t, u in rows],
+          ["biggest apps", "type", "size", "last used"], right=(2,))
+    cutoff = (dt.datetime.now() - dt.timedelta(days=90)).strftime("%Y-%m-%d")
+    unused = db.execute("select coalesce(label, pkg), last_used from apps where snap=? and "
+                        "(last_used is null or last_used < ?) order by last_used", (snap, cutoff)).fetchall()
+    say(f"\n  {B}{len(unused)} apps not used in 90+ days{R}: " + ", ".join(l for l, _ in unused))
+    t = db.execute("select count(*) from tabs where snap=?", (snap,)).fetchone()[0]
+    if t:
+        say(f"\n  {t} Firefox tabs indexed (phonebak tabs)")
+
+
+def file_query(a, snap):
+    q, args = "select path, size, mtime, kind, mime, width, height, duration_ms from files where snap=?", [snap]
+    if getattr(a, "kind", None):
+        q += f" and kind in ({','.join('?' * len(a.kind))})"
+        args += a.kind
+    if getattr(a, "min_size", None):
+        q += " and size >= ?"
+        args.append(a.min_size)
+    if getattr(a, "path", None):
+        q += " and path like ?"
+        args.append(f"%{a.path}%")
+    elif not getattr(a, "all_areas", False):
+        q += " and area not like 'Android/data/%' and area not like 'Android/obb/%'"
+    if getattr(a, "older", None):
+        q += " and mtime < ?"
+        args.append(int((dt.datetime.now() - dt.timedelta(days=a.older)).timestamp()))
+    q += " order by " + ("mtime desc" if getattr(a, "sort", "size") == "date" else "size desc")
+    return q, args
+
+
+def fmt_time(t):
+    return dt.datetime.fromtimestamp(t).strftime("%Y-%m-%d") if t else "-"
+
+
+def cmd_files(a):
+    db = open_db(offline_dir(a.model))
+    snap = latest_snap(db, a.snapshot)[0]
+    q, args = file_query(a, snap)
+    rows = db.execute(q, args).fetchall()
+    if a.tsv:
+        for r in rows:
+            print("\t".join("" if v is None else str(v) for v in r))
+        return
+    table([(human(s), k, fmt_time(m), rel(p)) for p, s, m, k, *_ in rows[:a.limit]],
+          ["size", "type", "modified", "path"], right=(0,))
+    say(f"  {D}{len(rows)} files, {human(sum(r[1] for r in rows))} total{R}")
+
+
+def cmd_apps(a):
+    db = open_db(offline_dir(a.model))
+    snap = latest_snap(db, a.snapshot)[0]
+    q = "select * from apps where snap=?"
+    args = [snap]
+    if a.games:
+        q += " and is_game=1"
+    if a.sideloaded:
+        q += " and sideloaded=1"
+    if a.unused:
+        q += " and (last_used is null or last_used < ?)"
+        args.append((dt.datetime.now() - dt.timedelta(days=a.unused)).strftime("%Y-%m-%d"))
+    cur = db.execute(q + " order by coalesce(apk_bytes,0)+coalesce(data_bytes,0)+ext_bytes desc", args)
+    cols = [c[0] for c in cur.description]
+    rows = [dict(zip(cols, r)) for r in cur]
+    if a.tsv:
+        print("\t".join(cols[1:]))
+        for r in rows:
+            print("\t".join("" if r[c] is None else str(r[c]) for c in cols[1:]))
+        return
+    table([(r["label"] or "?", r["pkg"], "game" if r["is_game"] else "app", human(r["apk_bytes"]),
+            human(r["data_bytes"]), human(r["ext_bytes"]), (r["last_used"] or "never")[:10],
+            "sideloaded" if r["sideloaded"] else (r["installer"] or "")) for r in rows],
+          ["name", "package", "type", "app", "data", "sdcard", "last used", "source"], right=(3, 4, 5))
+
+
+def cmd_tabs(a):
+    db = open_db(offline_dir(a.model))
+    snap = latest_snap(db, a.snapshot)[0]
+    rows = db.execute("select title, url, last_used from tabs where snap=? order by last_used desc", (snap,)).fetchall()
+    if a.tsv:
+        for t, u, l in rows:
+            print(f"{(t or '').replace(chr(9), ' ')}\t{u}\t{l or ''}")
+        return
+    for t, u, l in rows:
+        say(f"  {fmt_time(l)}  {B}{(t or '')[:70]}{R}\n              {D}{u}{R}")
+    say(f"  {D}{len(rows)} tabs{R}")
+
+
+def cmd_diff(a):
+    db = open_db(offline_dir(a.model))
+    snaps = [r[0] for r in db.execute("select id from snapshots order by id")]
+    if len(snaps) < 2 and not (a.a and a.b):
+        die("Need two snapshots to compare. Run `phonebak index` again later.")
+    sa, sb = a.a or snaps[-2], a.b or snaps[-1]
+    say(f"Changes from snapshot #{sa} to #{sb}")
+    for title, x, y in (("Removed files", sa, sb), ("New files", sb, sa)):
+        rows = db.execute("""select f.path, f.size, f.kind from files f where f.snap=? and not exists
+                             (select 1 from files g where g.snap=? and g.path=f.path) order by f.size desc""",
+                          (x, y)).fetchall()
+        step(f"{title}: {len(rows)} ({human(sum(r[1] for r in rows))})")
+        table([(human(s), k, rel(p)) for p, s, k in rows[:a.limit]], ["size", "type", "path"],
+              right=(0,))
+    for title, x, y in (("Uninstalled apps", sa, sb), ("New apps", sb, sa)):
+        rows = db.execute("""select coalesce(label, pkg), pkg, version from apps p where snap=? and not exists
+                             (select 1 from apps q where q.snap=? and q.pkg=p.pkg)""", (x, y)).fetchall()
+        step(f"{title}: {len(rows)}")
+        table(rows, ["name", "package", "version"])
+    rows = db.execute("""select coalesce(p.label, p.pkg), p.version, q.version from apps p join apps q
+                         on q.pkg=p.pkg and q.snap=? where p.snap=? and p.version_code is not q.version_code""",
+                      (sb, sa)).fetchall()
+    step(f"Updated apps: {len(rows)}")
+    table(rows, ["name", "from", "to"])
+
+
+def cmd_saves(a):
+    """Per game: are its saves backed up, partly, or out of adb's reach?"""
+    db = open_db(offline_dir(a.model))
+    snap, _, model = latest_snap(db, a.snapshot)
+    mdir = model_dir(model)
+    unread = {r[0] for r in db.execute("select path from unreadable")}
+    files = {}
+    for path, size, mtime, owner in db.execute("select path, size, mtime, owner from files where snap=? "
+                                               "and area like 'Android/data/%'", (snap,)):
+        files.setdefault(owner, []).append((path, size, mtime))
+    rows, renpy_stuck = [], []
+    for pkg, label, engine, game, ab, tsdk, has_sync in db.execute(
+            "select pkg, coalesce(label, pkg), engine, is_game, allow_backup, target_sdk, renpy_sync "
+            "from apps where snap=?", (snap,)):
+        is_game = game or engine not in (None, "html5")  # many normal apps ship web pages (html5)
+        if (not a.all and not is_game) or (a.engine and engine != a.engine):
+            continue
+        saves = [f for f in files.get(pkg, []) if not SKIP_DATA.search("/" + rel(f[0]))]
+        if engine == "renpy":  # save slots and persistent data; not security_keys.txt, sync/, logs
+            saves = [f for f in saves if re.search(r"/saves/([^/]+\.save|persistent)$", f[0])]
+        backed_set = {p for p, sz, mt in saves if (d := appdata_dest(mdir, rel(p))) and unchanged(d, sz, mt)}
+        backed = len(backed_set)
+        private = sum(p in unread and p not in backed_set for p, _, _ in saves)
+        pending = len(saves) - private - backed
+        adb_ok = bool(ab) and (tsdk or 99) <= 30
+        internal = (mdir / "appdata" / pkg / "internal").is_dir()
+        exports = (mdir / "appdata" / pkg / "exports").is_dir()
+        if private and not (adb_ok and internal):
+            if adb_ok:
+                rank, st = 1, f"{YEL}{private} private: run `backup --adb-backup`{R}"
+            elif engine == "renpy":
+                rank, st = 0, f"{RED}{private} private{R}: run `phonebak backup --renpy`"
+                if has_sync:
+                    renpy_stuck.append(label)
+            elif backed:
+                rank, st = 1, f"{YEL}partly: {private} private file(s) not backable{R}"
+            else:
+                rank, st = 0, f"{RED}NOT backable: saves are private to the app{R}"
+        elif not saves and not internal and not exports:
+            rank, st = (1, f"{YEL}internal only: run `backup --adb-backup`{R}") if adb_ok else \
+                (2, f"{D}no saves on shared storage (internal only or online){R}")
+        elif pending:
+            rank, st = 3, f"{YEL}{pending} not backed up yet: run `phonebak backup`{R}"
+        else:
+            rank, st = 4, f"{GRN}backed up{R}" + (" (adb backup)" if internal else "") + (" (app's own backups)" if exports else "")
+        rows.append((rank, label, engine or "-", len(saves), backed, private, st))
+    rows.sort(key=lambda r: (r[0], r[1].lower()))
+    table([r[1:] for r in rows], ["game", "engine", "save files", "backed up", "private", "status"], right=(2, 3, 4))
+    shared = {}
+    for path, size, mtime in db.execute("select path, size, mtime from files where snap=? and area not like "
+                                        "'Android/%'", (snap,)):
+        r = rel(path)
+        if SHARED_SAVES.search("/" + r):
+            folder = "/".join(r.split("/")[:2])
+            d = safe_dest(mdir / "saves", r)
+            n, b = shared.get(folder, (0, 0))
+            shared[folder] = (n + 1, b + bool(d and unchanged(d, size, mtime)))
+    if shared and not a.engine:
+        step("Saves next to games in shared storage (JoiPlay RPG Maker, Flash/Ruffle), copied to saves/")
+        table([(f, n, b, f"{GRN}backed up{R}" if b == n else f"{YEL}{n - b} not backed up yet: run `phonebak backup`{R}")
+               for f, (n, b) in sorted(shared.items())], ["folder", "save files", "backed up", "status"], right=(1, 2))
+    say(f"""
+  {D}private      the game made its saves readable only by itself; adb (and Shizuku without root) can't copy them
+  adb backup   older games (target SDK <= 30) can hand their saves over: `phonebak backup --adb-backup` + tap on phone
+  internal     saves never leave the app's internal storage; only adb backup (if allowed) or root reach them
+  --renpy      Ren'Py games read extra scripts from Android/data/<pkg>/files/game/; phonebak drops one there that
+               makes the game copy its saves somewhere adb can read, opens the game ~20s, then removes it all
+  Ren'Py Sync  fallback built into Ren'Py 8.1+/7.6+ games: Save/Load menu > Upload Sync gives a code,
+               Download Sync on the new device. Not an app; works if the developer kept the buttons.{R}""")
+    if renpy_stuck:
+        say(f"  {B}If --renpy fails for one, these have Ren'Py Sync:{R} {', '.join(sorted(renpy_stuck))}")
+
+
+# ------------------------------------------------------------------ review (fzf)
+def review_env(a, mdir, serial):
+    return {**os.environ, "PHONEBAK_MODEL": mdir.name, "PHONEBAK_SERIAL": serial or "",
+            "PHONEBAK_FILTER": json.dumps({k: v for k, v in vars(a).items()
+                                           if k in ("kind", "min_size", "path", "older", "sort", "all_areas",
+                                                    "undecided")})}
+
+
+def cmd_list(a):
+    """Internal: lines for fzf. Field 1 (hidden) is the target."""
+    marks = {k: f"{c}{k[0].upper()}\033[0m" for k, c in
+             (("keep", "\033[32m"), ("save", "\033[32m"), ("archive", "\033[36m"), ("delete", "\033[31m"),
+              ("uninstall", "\033[31m"))}
+    db = open_db(offline_dir(None))
+    snap = latest_snap(db)[0]
+    dec = {t: (act if applied is None else "kept") for t, act, applied in
+           db.execute("select target, action, applied_at from decisions where applied_at is null or action='keep'")}
+    marks["kept"] = "\033[2mk\033[0m"  # kept: copy already on the PC
+    # Already archived/deleted/uninstalled: gone from the phone even if the last index still lists them.
+    # A file is hidden only while the index shows the same size/date it had when you marked it.
+    gone = {t: (sz, mt) for t, sz, mt in db.execute(
+        "select target, size, mtime from decisions where applied_at is not null and action != 'keep' "
+        "and action != 'save'")}
+    f = argparse.Namespace(**json.loads(os.environ.get("PHONEBAK_FILTER", "{}")))
+    if a.what == "apps":
+        for pkg, label, g, t, used in db.execute(
+                """select pkg, coalesce(label, pkg), is_game, coalesce(apk_bytes,0)+coalesce(data_bytes,0)+ext_bytes t,
+                   last_used from apps where snap=? order by t desc""", (snap,)):
+            m = dec.get("app:" + pkg)
+            if "app:" + pkg in gone:
+                continue
+            if getattr(f, "undecided", False) and m:
+                continue
+            print(f"app:{pkg}\t{marks.get(m, ' ')}\t{human(t):>7}\t{'game' if g else 'app ':4}\t"
+                  f"{(used or 'never')[:10]:10}\t{label}  \033[2m{pkg}\033[0m")
+        return
+    q, args = file_query(f, snap)
+    for p, s, m, k, *_ in db.execute(q, args):
+        d = dec.get(p)
+        if gone.get(p) == (s, m):
+            continue
+        if getattr(f, "undecided", False) and d:
+            continue
+        print(f"{p}\t{marks.get(d, ' ')}\t{human(s):>7}\t{k:8}\t{fmt_time(m)}\t{rel(p)}")
+
+
+def cmd_mark(a):
+    db = open_db(offline_dir(None))
+    snap = latest_snap(db)[0]
+    serial = db.execute("select serial from snapshots where id=?", (snap,)).fetchone()[0]
+    now = dt.datetime.now().replace(microsecond=0).isoformat(" ")
+    for t in a.targets:
+        if a.action == "clear":
+            db.execute("delete from decisions where target=? and applied_at is null", (t,))
+            continue
+        st = db.execute("select size, mtime from files where snap=? and path=?", (snap, t)).fetchone() or (None, None)
+        db.execute("insert or replace into decisions(target, type, action, decided_at, size, mtime, serial) "
+                   "values(?,?,?,?,?,?,?)", (t, "app" if t.startswith("app:") else "file", a.action, now, *st, serial))
+    db.commit()
+
+
+def pull_cached(adb, path, size, mtime, head=None):
+    CACHE.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha1(f"{path}\0{size}\0{mtime}".encode()).hexdigest()
+    dest = CACHE / (key + ("-head" if head else "") + Path(path).suffix)
+    if not dest.exists():
+        part = dest.with_name(dest.name + ".part")
+        if head:
+            part.write_bytes(adb.out(f"head -c {head} {shlex.quote(path)}", binary=True))
+        else:
+            adb.run("pull", path, str(part))
+        if part.exists() and part.stat().st_size and (head or part.stat().st_size == size):
+            os.replace(part, dest)
+        else:
+            part.unlink(missing_ok=True)
+    return dest if dest.exists() else None
+
+
+def video_preview(adb, path, size, mtime):
+    """A ~3 s animated GIF of the start of a video, without pulling the whole file: fetch the first 12M and the
+    last 4M (MP4 keeps its index at either end) into a sparse file of the real size, then let ffmpeg read it."""
+    CACHE.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha1(f"{path}\0{size}\0{mtime}".encode()).hexdigest()
+    gif, jpg = CACHE / f"{key}-clip.gif", CACHE / f"{key}-frame.jpg"
+    for done in (gif, jpg):
+        if done.exists() and done.stat().st_size:
+            return done
+    q = shlex.quote(path)
+    head = adb.out(f"head -c {12 << 20} {q}", binary=True)
+    tail = adb.out(f"tail -c {4 << 20} {q}", binary=True) if size > (16 << 20) else b""
+    with tempfile.NamedTemporaryFile(suffix=Path(path).suffix, dir=CACHE) as sparse:
+        sparse.write(head)
+        if tail:
+            sparse.seek(size - len(tail))
+            sparse.write(tail)
+        sparse.truncate(size)
+        sparse.flush()
+        ff = ["ffmpeg", "-loglevel", "quiet", "-y", "-i", sparse.name]
+        subprocess.run(ff + ["-t", "3", "-vf", "fps=8,scale=360:-2:flags=lanczos", "-loop", "0", str(gif)])
+        if gif.exists() and gif.stat().st_size:
+            return gif
+        gif.unlink(missing_ok=True)
+        subprocess.run(ff + ["-frames:v", "1", str(jpg)])
+    return jpg if jpg.exists() and jpg.stat().st_size else None
+
+
+def show_image(img, cols, lines):
+    """Draw an image in the fzf preview: kitty graphics (real pixels, animated GIFs, works inside tmux with
+    allow-passthrough) when running in kitty, else chafa."""
+    sys.stdout.flush()
+    kitten = ["kitten"] if shutil.which("kitten") else ["kitty", "+kitten"] if shutil.which("kitty") else None
+    if os.environ.get("KITTY_WINDOW_ID") and kitten:
+        # Same recipe as fzf's fzf-preview.sh: unicode placeholders flow with the preview text.
+        icat = [*kitten, "icat", "--clear", "--transfer-mode=memory", "--unicode-placeholder", "--stdin=no",
+                f"--place={cols}x{lines}@0x0"]
+        r = subprocess.run(icat + [str(img)], capture_output=True)
+        if r.returncode or not r.stdout:  # no terminal to ask for its size: assume ~10x20 px cells
+            r = subprocess.run(icat + [f"--use-window-size={cols},{lines},{cols * 10},{lines * 20}", str(img)],
+                               capture_output=True)
+        if r.returncode == 0 and r.stdout:
+            sys.stdout.buffer.write(r.stdout.rstrip(b"\n") + b"\033[m")
+            sys.stdout.flush()
+            return
+    if shutil.which("chafa"):
+        if img.suffix.lower() == ".gif":  # chafa would loop the animation forever; show the first frame
+            still = img.with_name(img.stem + "-still.png")
+            if not still.exists():
+                subprocess.run(["ffmpeg", "-loglevel", "quiet", "-y", "-i", str(img), "-frames:v", "1", str(still)])
+            img = still if still.exists() else img
+        subprocess.run(["chafa", f"--size={cols}x{lines}", "--duration=0", str(img)])
+
+
+OFFICE_EXT = {".doc", ".docx", ".odt", ".rtf", ".xls", ".xlsx", ".ods", ".ppt", ".pptx", ".odp"}
+TEXT_EXT = {".txt", ".md", ".json", ".xml", ".csv", ".html", ".htm", ".css", ".js", ".py", ".sh", ".r", ".rmd",
+            ".yml", ".yaml", ".ini", ".log", ".toml", ".srt", ".tex"}
+
+
+def pdf_first_page(pdf):
+    """(png of page 1, page count) via poppler; cached next to the pdf."""
+    png = pdf.with_name(pdf.stem + "-p1.png")
+    if not png.exists():
+        subprocess.run(["pdftoppm", "-png", "-f", "1", "-l", "1", "-singlefile", "-scale-to", "1200",
+                        str(pdf), str(png.with_suffix(""))], capture_output=True, timeout=30)
+    info = subprocess.run(["pdfinfo", str(pdf)], capture_output=True, text=True).stdout
+    pages = (re.search(r"^Pages:\s+(\d+)", info, re.M) or [None, "?"])[1]
+    return (png if png.exists() else None), pages
+
+
+def office_to_pdf(doc):
+    """PDF of an Office/LibreOffice document if already converted; otherwise start LibreOffice in the background
+    (one conversion at a time, own profile so it never clashes with an open LibreOffice) and return None."""
+    pdf = doc.with_suffix(".pdf")
+    if pdf.exists():
+        return pdf
+    lock = CACHE / "lo.lock"
+    try:
+        os.kill(int(lock.read_text()), 0)
+        return None  # another conversion is running
+    except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
+        pass
+    if shutil.which("soffice"):
+        outdir = CACHE / "lo-out"
+        made = outdir / (doc.stem + ".pdf")
+        cmd = (f"timeout 300 soffice -env:UserInstallation=file://{CACHE}/lo-profile --headless --convert-to pdf "
+               f"--outdir {shlex.quote(str(outdir))} {shlex.quote(str(doc))} >/dev/null 2>&1; "
+               f"[ -f {shlex.quote(str(made))} ] && mv {shlex.quote(str(made))} {shlex.quote(str(pdf))}; "
+               f"rm -f {shlex.quote(str(lock))}")
+        proc = subprocess.Popen(["sh", "-c", cmd], start_new_session=True,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        lock.write_text(str(proc.pid))
+    return None
+
+
+def office_text(doc):
+    """Plain text straight from the XML inside docx/xlsx/pptx/odt/ods/odp (instant, no LibreOffice)."""
+    try:
+        with zipfile.ZipFile(doc) as z:
+            names = z.namelist()
+            parts = (["word/document.xml"] if "word/document.xml" in names else
+                     sorted((n for n in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
+                            key=lambda n: int(re.search(r"\d+", n.rsplit("/", 1)[1])[0])) or
+                     (["xl/sharedStrings.xml"] if "xl/sharedStrings.xml" in names else []) or
+                     (["content.xml"] if "content.xml" in names else []))
+            out = []
+            for n in parts:
+                x = z.read(n).decode("utf-8", "replace")
+                x = re.sub(r"</(w:p|a:p|text:p|text:h|si)>", "\n", x)
+                out.append(html.unescape(re.sub(r"<[^>]+>", "", x)))
+            return "\n".join(l for l in "\n".join(out).split("\n") if l.strip())
+    except (zipfile.BadZipFile, KeyError):
+        return ""
+
+
+def epub_cover(epub):
+    out = epub.with_name(epub.stem + "-cover")
+    for f in epub.parent.glob(out.name + ".*"):
+        return f
+    try:
+        with zipfile.ZipFile(epub) as z:
+            imgs = [i for i in z.infolist() if re.search(r"\.(jpe?g|png|gif|webp)$", i.filename, re.I)]
+            if not imgs:
+                return None
+            best = next((i for i in imgs if "cover" in i.filename.lower()), max(imgs, key=lambda i: i.file_size))
+            dest = out.with_suffix(Path(best.filename).suffix.lower())
+            dest.write_bytes(z.read(best))
+            return dest
+    except zipfile.BadZipFile:
+        return None
+
+
+def doc_preview(adb, path, size, mtime, mime, cols, lines):
+    """Prints text documents (highlighted); returns an image to show for PDFs, Office files and EPUBs."""
+    ext = Path(path).suffix.lower()
+    if ext in TEXT_EXT or (mime or "").startswith("text/"):
+        data = adb.out(f"head -c 65536 {shlex.quote(path)}", binary=True)
+        bat = shutil.which("batcat") or shutil.which("bat")
+        if bat:
+            r = subprocess.run([bat, "--color=always", "--style=plain", "--paging=never", f"--terminal-width={cols}",
+                                f"--line-range=:{lines}", f"--file-name={Path(path).name}"], input=data,
+                               capture_output=True)
+            sys.stdout.buffer.write(r.stdout)
+        else:
+            print("\n".join(data.decode("utf-8", "replace").split("\n")[:lines]))
+        return None
+    if ext not in OFFICE_EXT | {".pdf", ".epub"} or size > 60 << 20:
+        return None
+    local = pull_cached(adb, path, size, mtime)
+    if not local:
+        return None
+    if ext == ".epub":
+        return epub_cover(local)
+    pdf = local if ext == ".pdf" else office_to_pdf(local)
+    if not pdf or not shutil.which("pdftoppm"):
+        if ext in OFFICE_EXT:
+            text = office_text(local)
+            print(f"\033[2m(page view is being made by LibreOffice: come back to this file in a few seconds)\033[0m")
+            print("\n".join(text.split("\n")[:lines]) if text else "(no text found)")
+        return None
+    png, pages = pdf_first_page(pdf)
+    print(f"page 1 of {pages}")
+    return png
+
+
+def cmd_preview(a):
+    db = open_db(offline_dir(None))
+    snap = latest_snap(db)[0]
+    cols = int(os.environ.get("FZF_PREVIEW_COLUMNS", 80))
+    lines = int(os.environ.get("FZF_PREVIEW_LINES", 30))
+    t = a.target
+    if t.startswith("app:"):
+        cur = db.execute("select * from apps where snap=? and pkg=?", (snap, t[4:]))
+        r = cur.fetchone()
+        if not r:
+            return
+        for c, v in zip([c[0] for c in cur.description][1:], r[1:]):
+            if c.endswith("bytes"):
+                v = human(v)
+            print(f"{c:13} {v if v is not None else '-'}")
+        appdata = model_dir(db.execute("select model from snapshots where id=?", (snap,)).fetchone()[0]) / "appdata" / t[4:]
+        print(f"{'data backed up':13} {'yes' if appdata.exists() else 'no'}")
+        return
+    r = db.execute("select size, mtime, kind, mime, width, height, duration_ms from files where snap=? and path=?",
+                   (snap, t)).fetchone()
+    if not r:
+        return
+    size, mtime, kind, mime, w, h, dur = r
+    print(f"{rel(t)}\n{human(size)}  {kind}  {mime or ''}  {fmt_time(mtime)}"
+          + (f"  {w}x{h}" if w else "") + (f"  {dur // 60000}:{dur // 1000 % 60:02d}" if dur else ""))
+    serial = os.environ.get("PHONEBAK_SERIAL")
+    if not serial or kind not in ("image", "video", "document"):
+        return
+    adb = Adb(serial)
+    img = None
+    if kind == "image" and size < 40 << 20:
+        img = pull_cached(adb, t, size, mtime)
+    elif kind == "video" and shutil.which("ffmpeg"):
+        img = video_preview(adb, t, size, mtime)
+    elif kind == "document":
+        img = doc_preview(adb, t, size, mtime, mime, cols, max(lines - 3, 5))
+    if img:
+        show_image(img, cols, max(lines - 3, 5))
+
+
+def cmd_open(a):
+    db = open_db(offline_dir(None))
+    r = db.execute("select size, mtime from files where snap=? and path=?", (latest_snap(db)[0], a.target)).fetchone()
+    path = r and pull_cached(Adb(os.environ["PHONEBAK_SERIAL"]), a.target, *r)
+    if path:
+        subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def cmd_review(a):
+    if not shutil.which("fzf"):
+        die("review needs fzf")
+    try:
+        adb = connect(a.serial)
+        serial = adb.serial
+    except SystemExit:
+        serial = None
+        warn("No phone connected: previews of images/videos are off, decisions are still saved.")
+    mdir = offline_dir(a.model)
+    env = review_env(a, mdir, serial)
+    me = shlex.quote(os.path.realpath(sys.argv[0]))
+    what = "apps" if a.what == "apps" else "files"
+    lst = f"{me} _list {what}"
+    if what == "apps":
+        acts = {"ctrl-k": "keep", "ctrl-a": "archive", "ctrl-x": "uninstall"}
+        help_ = ("ctrl-k keep: APK+data to PC, stays installed\n"
+                 "ctrl-a archive: APK+data to PC, uninstall\n"
+                 "ctrl-x uninstall   ctrl-u clear   ctrl-/ preview")
+    else:
+        acts = {"ctrl-k": "keep", "ctrl-a": "archive", "ctrl-x": "delete"}
+        help_ = ("ctrl-k keep: copy to PC, stays on phone\n"
+                 "ctrl-a archive: move to PC      ctrl-x delete\n"
+                 "ctrl-u clear  ctrl-o open  tab select  ctrl-/ preview")
+    binds = [f"{k}:execute-silent({me} _mark {v} {{+s1}})+reload-sync({lst})+clear-selection+down"
+             for k, v in acts.items()]
+    binds.append(f"ctrl-u:execute-silent({me} _mark clear {{+s1}})+reload-sync({lst})+clear-selection")
+    binds.append("ctrl-/:toggle-preview")
+    if what == "files":
+        binds.append(f"ctrl-o:execute-silent({me} _open {{s1}})")
+    cmd = ["fzf", "--ansi", "--multi", "--no-sort", "--layout=reverse", "--delimiter", "\t", "--with-nth", "2..",
+           "--header", help_, "--preview", f"{me} _preview {{s1}}", "--preview-window", "right,45%",
+           "--bind", f"start:reload({lst})"]
+    for b in binds:
+        cmd += ["--bind", b]
+    subprocess.run(cmd, env=env)
+    pending = open_db(mdir).execute("select action, count(*) from decisions where applied_at is null "
+                                    "group by action").fetchall()
+    if pending:
+        say("  Pending: " + ", ".join(f"{n} to {act}" for act, n in pending) + ". Run `phonebak apply` to do it.")
+
+
+# ------------------------------------------------------------------ apply
+HEVC_ARCHIVE_SUFFIXES = {".mp4", ".mov", ".m4v", ".mkv"}
+ARCHIVE_VIDEO_HASHES = "user.phonebak.archive-video-hashes"
+FFMPEG = ("ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-xerror")
+
+
+def video_command(*args):
+    result = subprocess.run(args, capture_output=True, text=True)
+    if result.returncode or result.stderr:
+        detail = result.stderr.strip().splitlines()
+        raise ValueError(detail[0] if detail else f"{args[0]} exited {result.returncode}")
+    return result.stdout
+
+
+def video_probe(path, *args):
+    return json.loads(video_command("ffprobe", "-v", "error", *args, "-of", "json", str(path)))
+
+
+def video_info(path):
+    return video_probe(path, "-show_streams", "-show_format", "-show_chapters")
+
+
+def packet_times(path, stream):
+    packets = video_probe(path, "-select_streams", str(stream["index"]), "-show_packets",
+                          "-show_entries", "packet=pts").get("packets", ())
+    time_base = Fraction(stream["time_base"])
+    return sorted(int(p["pts"]) * time_base for p in packets)
+
+
+def stream_rotation(stream):
+    for side in stream.get("side_data_list", ()):
+        if "rotation" in side:
+            return side["rotation"]
+    return -int(stream.get("tags", {}).get("rotate", "0"))
+
+
+def verify_archive_video(source, original, output):
+    encoded = video_info(output)
+    if original["chapters"] != encoded["chapters"]:
+        raise ValueError("chapter information changed")
+    structural_tags = {"major_brand", "minor_version", "compatible_brands", "encoder"}
+    old_tags = {k.lower(): v for k, v in original["format"].get("tags", {}).items()}
+    new_tags = {k.lower(): v for k, v in encoded["format"].get("tags", {}).items()}
+    if any(new_tags.get(k) != old_tags[k] for k in old_tags.keys() - structural_tags):
+        raise ValueError("container metadata changed")
+    old_streams, new_streams = original["streams"], encoded["streams"]
+    if [s["codec_type"] for s in old_streams] != [s["codec_type"] for s in new_streams]:
+        raise ValueError("stream layout changed")
+    for old, new in zip(old_streams, new_streams):
+        video = old["codec_type"] == "video"
+        if new["codec_name"] != ("hevc" if video else old["codec_name"]):
+            raise ValueError("unexpected stream codec")
+        fields = (("width", "height", "pix_fmt", "color_space", "color_transfer",
+                   "color_primaries", "chroma_location") if video else ("sample_rate", "channels"))
+        for field in fields:
+            if old.get(field) != new.get(field):
+                raise ValueError(f"{old['codec_type']} {field} changed")
+        if video:
+            # Unspecified range in ordinary YUV is interpreted as limited.
+            default_range = "tv" if old["pix_fmt"].startswith("yuv") and not old["pix_fmt"].startswith("yuvj") else None
+            if old.get("color_range", default_range) != new.get("color_range", default_range):
+                raise ValueError("video color range changed")
+        if video and (stream_rotation(old) != stream_rotation(new)
+                      or old.get("sample_aspect_ratio", "1:1") != new.get("sample_aspect_ratio", "1:1")):
+            raise ValueError("video orientation or aspect ratio changed")
+        old_times, new_times = packet_times(source, old), packet_times(output, new)
+        if (not old_times or len(old_times) != len(new_times)
+                or any(abs(a - b) > Fraction(1, 500) for a, b in zip(old_times, new_times))):
+            raise ValueError(f"{old['codec_type']} packet count or timestamps changed")
+    if any(stream["codec_type"] == "audio" for stream in old_streams):
+        def audio_hash(path):
+            return video_command(*FFMPEG, "-i", str(path), "-map", "0:a", "-c", "copy", "-f", "streamhash", "-")
+        if audio_hash(source) != audio_hash(output):
+            raise ValueError("audio payload changed")
+    video_command(*FFMPEG, "-threads", "2", "-i", str(output), "-map", "0:v:0", "-an",
+                  "-vsync", "0", "-enc_time_base:v", "-1", "-f", "null", "-")
+
+
+def compress_archive_video(path, source_hash):
+    """Atomically replace an archived video only after verifying a smaller HEVC copy."""
+    try:
+        original = video_info(path)
+        streams = original["streams"]
+        videos = [s for s in streams if s["codec_type"] == "video"]
+        if (len(videos) != 1 or videos[0]["codec_name"] == "hevc"
+                or videos[0].get("disposition", {}).get("attached_pic")
+                or any(s["codec_type"] not in {"video", "audio"} for s in streams)):
+            return 0
+        video = videos[0]
+        if video.get("color_transfer") in {"smpte2084", "arib-std-b67"}:
+            return 0
+        before = path.stat()
+        say(f"  Encoding archived video at HEVC CRF 22: {path.name}")
+        with tempfile.TemporaryDirectory(prefix=".phonebak-video-", dir=path.parent) as work:
+            output = Path(work) / ("encoded" + path.suffix)
+            mov_options = []
+            if path.suffix.lower() != ".mkv":
+                mov_options = ["-tag:v:0", "hvc1", "-movflags", "+faststart+use_metadata_tags",
+                               "-video_track_timescale", str(Fraction(video["time_base"]).denominator)]
+            video_command(*FFMPEG, "-noautorotate", "-threads", "2", "-i", str(path), "-map", "0",
+                          "-map_metadata", "0", "-map_chapters", "0", "-c", "copy", "-vsync", "0",
+                          "-enc_time_base:v", "-1", "-c:v:0", "libx265", "-preset", "slow", "-crf", "22",
+                          "-x265-params", "pools=5:log-level=error", *mov_options, str(output))
+            saved = before.st_size - output.stat().st_size
+            if saved <= 0:
+                return 0
+            verify_archive_video(path, original, output)
+            after = path.stat()
+            if (before.st_ino, before.st_dev, before.st_size, before.st_mtime_ns) != (
+                    after.st_ino, after.st_dev, after.st_size, after.st_mtime_ns):
+                raise ValueError("archived source changed during encoding")
+            shutil.copystat(path, output)
+            try:
+                hashes = f"{source_hash}:{local_sha256(output)}".encode("ascii")
+                os.setxattr(output, ARCHIVE_VIDEO_HASHES, hashes)
+            except OSError:
+                pass  # The filesystem may not support extended attributes.
+            with output.open("rb") as file:
+                os.fsync(file.fileno())
+            os.replace(output, path)
+            return saved
+    except (OSError, ValueError, KeyError, ZeroDivisionError) as error:
+        warn(f"Kept original archive video {path.name}: {error}")
+        return 0
+
+
+def remote_sha256(adb, path):
+    out, rc = adb.sh(f"sha256sum {shlex.quote(path)}")
+    return out.split(" ")[0].strip() if rc == 0 else None
+
+
+def local_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sync_archive_copy(path):
+    with path.open("rb") as file:
+        os.fsync(file.fileno())
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def remote_exists(adb, path):
+    return adb.sh(f"[ -e {shlex.quote(path)} ]")[1] == 0
+
+
+def archive_dest(mdir, target, remote_hash, allow_hevc=False):
+    """(destination, already_there). Never overwrites an earlier archived version."""
+    base = safe_dest(mdir / "archive", rel(target))
+    if base is None:
+        return None, False
+    cand, i = base, 0
+    while cand.exists():
+        digest = local_sha256(cand)
+        if digest == remote_hash:
+            return cand, True
+        if allow_hevc:
+            try:
+                if os.getxattr(cand, ARCHIVE_VIDEO_HASHES) == f"{remote_hash}:{digest}".encode("ascii"):
+                    return cand, True
+            except OSError:
+                pass
+        i += 1
+        cand = base.with_name(f"{base.stem}.{dt.date.today()}.{i}{base.suffix}")
+    return cand, False
+
+
+def apply_file(adb, mdir, target, act, size, mtime, compress_videos=True):
+    q = shlex.quote(target)
+    out, rc = adb.sh(f"stat -c '%s %Y' {q}")
+    if rc != 0:
+        return "gone from phone", True
+    if size is None:
+        return "was not in the index when marked, skipped", False
+    if act != "keep" and tuple(map(int, out.split()[:2])) != (size, mtime):
+        return "changed since you marked it, skipped (decision dropped, review it again)", None
+    if act == "delete":
+        adb.sh(f"rm -f {q}")
+        return ("deleted", True) if not remote_exists(adb, target) else ("delete failed", False)
+    remote_hash = remote_sha256(adb, target)
+    if not remote_hash:
+        return "could not read the file, kept on phone", False
+    transcode = act == "archive" and compress_videos and Path(target).suffix.lower() in HEVC_ARCHIVE_SUFFIXES
+    dest, there = archive_dest(mdir, target, remote_hash, allow_hevc=transcode)
+    if dest is None:
+        return "unsafe path, skipped", False
+    if not there:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.with_name(dest.name + ".part")
+        adb.run("pull", "-a", target, str(part))
+        if not part.exists() or local_sha256(part) != remote_hash:
+            part.unlink(missing_ok=True)
+            return "copy failed, kept on phone", False
+        os.replace(part, dest)
+    if act == "keep":
+        return ("already on PC" if there else "copied to PC") + ", still on phone", True
+    try:
+        sync_archive_copy(dest)
+    except OSError as error:
+        return f"could not sync archive copy, kept on phone: {error}", False
+    adb.sh(f"rm -f {q}")
+    if remote_exists(adb, target):
+        return "copied, but delete failed", False
+    if transcode:
+        saved = compress_archive_video(dest, remote_hash)
+        if saved:
+            return f"archived as HEVC CRF 22 ({human(saved)} saved)", True
+    return "archived", True
+
+
+def cmd_apply(a):
+    adb = connect(a.serial)
+    props = adb.props()
+    mdir = model_dir(props.get("ro.product.model", "phone"))
+    if a.dry_run:
+        apply_decisions(a, adb, props, mdir)
+        return
+    mdir.mkdir(parents=True, exist_ok=True)
+    with (mdir / ".apply.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            die("Another phonebak apply is running for this model.")
+        apply_decisions(a, adb, props, mdir)
+
+
+def apply_decisions(a, adb, props, mdir):
+    db = open_db(mdir)
+    serial = props.get("ro.serialno", adb.serial)
+    todo = db.execute("select target, action, size, mtime, serial from decisions where applied_at is null "
+                      "order by action").fetchall()
+    if not todo:
+        ok("Nothing to apply. Mark files with `phonebak review` first.")
+        return
+    other = [t for t, _, _, _, s_ in todo if s_ and s_ != serial]
+    if other:
+        die(f"{len(other)} decisions were made for another phone of this model (serial {todo[0][4]}); "
+            f"connect that phone.")
+    names = {"keep": "keep (copy to PC, stays on the phone)", "archive": "archive (move to PC, off the phone)",
+             "save": "keep (copy to PC, stays on the phone)"}
+    if not a.original_videos and any(act == "archive" and not target.startswith("app:")
+                                     and Path(target).suffix.lower() in HEVC_ARCHIVE_SUFFIXES
+                                     for target, act, *_ in todo):
+        say("  Archived videos will use HEVC CRF 22 when the verified copy is smaller.")
+    for act in ("keep", "save", "archive", "delete", "uninstall"):
+        items = [(t, sz) for t, x, sz, _, _ in todo if x == act]
+        if items:
+            total = sum(sz or 0 for _, sz in items)
+            say(f"  {B}{names.get(act, act)}{R}: {len(items)}" + (f" ({human(total)})" if total else ""))
+            for t, _ in items[:8]:
+                say(f"    {D}{rel(t)}{R}")
+            if len(items) > 8:
+                say(f"    {D}… and {len(items) - 8} more{R}")
+    if a.dry_run:
+        return
+    if not (a.yes or confirm("Apply these changes on the phone? Deleted files can't be recovered")):
+        say("  Cancelled.")
+        return
+    done = failed = 0
+    now = lambda: dt.datetime.now().replace(microsecond=0).isoformat(" ")
+    try:
+        for target, act, size, mtime, _ in todo:
+            if target.startswith("app:"):
+                pkg = target[4:]
+                apk_dir = None
+                if act in ("keep", "save"):  # stays installed: copy APK + whatever data adb can read
+                    data_ok = backup_before_uninstall(adb, mdir, pkg, uninstalling=False)
+                    apk_dir = save_apk(adb, db, mdir, pkg)
+                    good = bool(apk_dir)
+                    result = (f"kept (APK+data copied to PC: {apk_dir.relative_to(mdir)}"
+                              + ("" if data_ok else ", some data private") + "), still installed") if good \
+                        else "APK copy failed"
+                elif not backup_before_uninstall(adb, mdir, pkg):
+                    result, good = "data backup incomplete, not uninstalled", False
+                elif act == "archive" and not (apk_dir := save_apk(adb, db, mdir, pkg)):
+                    result, good = "APK copy failed, not uninstalled", False
+                else:
+                    out, _ = adb.sh(f"pm uninstall {shlex.quote(pkg)}")
+                    good = out.strip().startswith("Success")
+                    kept = f"APK in {apk_dir.relative_to(mdir)}, reinstall with `phonebak reinstall {pkg}`" \
+                        if apk_dir else "data saved in appdata/"
+                    result = f"uninstalled ({kept})" if good else f"uninstall failed: {out.strip()}"
+            else:
+                result, good = apply_file(adb, mdir, target, act, size, mtime,
+                                          compress_videos=not a.original_videos)
+            if good is None:  # stale decision: forget it so it shows up undecided in the next review
+                db.execute("delete from decisions where target=?", (target,))
+                good = False
+            else:
+                db.execute("update decisions set applied_at=?, result=? where target=?",
+                           (now() if good else None, result, target))
+            db.commit()
+            done += good
+            failed += not good
+            (ok if good else warn)(f"{result}: {rel(target)}")
+    except AdbError as e:
+        db.commit()
+        die(f"{e}. Stopped; what was done so far is recorded, run `phonebak apply` again to continue.")
+    ok(f"{done} done, {failed} skipped/failed. Run `phonebak index` to refresh the index.")
+
+
+# ------------------------------------------------------------------ reinstall
+def cmd_reinstall(a):
+    saved = sorted(BASE.glob("*/appdata/*/apk/*/*.apk"))
+    by_pkg = {}
+    for apk in saved:
+        by_pkg.setdefault(apk.parts[-4], {}).setdefault(apk.parent, []).append(apk)
+    if not a.pkg:
+        if not by_pkg:
+            ok("No saved APKs yet. Keep (ctrl-k) or archive (ctrl-a) apps in `phonebak review apps`.")
+            return
+        rows = []
+        for pkg, vers in sorted(by_pkg.items()):
+            for vdir, apks in vers.items():
+                rows.append((pkg, vdir.name, vdir.parts[-5], len(apks), human(sum(f.stat().st_size for f in apks))))
+        table(rows, ["package", "version", "from phone", "apks", "size"], right=(3, 4))
+        return
+    vers = by_pkg.get(a.pkg)
+    if not vers:
+        die(f"No saved APK for {a.pkg}. Run `phonebak reinstall` to list them.")
+    vdir = max(vers, key=lambda d: d.stat().st_mtime) if not a.version else \
+        next((d for d in vers if d.name == a.version), None) or die(f"No version {a.version}")
+    adb = connect(a.serial)
+    apks = [str(f) for f in sorted(vers[vdir], key=lambda f: f.name != "base.apk")]
+    verb = "install-multiple" if len(apks) > 1 else "install"
+    r = adb.run(verb, "-r", *apks)
+    out = (r.stdout + r.stderr).decode(errors="replace").strip()
+    if "INSTALL_FAILED_DEPRECATED_SDK_VERSION" in out:
+        # Android 14+ refuses apps built for very old versions (target SDK < 23, < 24 on Android 15+)
+        # unless installed from a PC with this flag. They still run, with an "older version" warning.
+        warn("This phone blocks apps built for very old Android versions; installing anyway")
+        r = adb.run(verb, "-r", "--bypass-low-target-sdk-block", *apks)
+        out = (r.stdout + r.stderr).decode(errors="replace").strip()
+    if "Success" not in out:
+        die(f"install failed: {out}")
+    ok(f"Installed {a.pkg} ({vdir.name})")
+    obb = vdir.parent.parent / "obb"
+    if obb.is_dir() and any(obb.iterdir()):
+        adb.run("shell", "mkdir", "-p", f"{ROOT}/Android/obb/{a.pkg}")
+        r = adb.run("push", *[str(f) for f in obb.iterdir()], f"{ROOT}/Android/obb/{a.pkg}/")
+        (ok if r.returncode == 0 else warn)("Game data (obb) restored" if r.returncode == 0 else "obb copy failed")
+    data = [d for d in ("external", "exports", "internal", "media") if (vdir.parent.parent / d).is_dir()]
+    if data:
+        say(f"  {D}Saved data is in {vdir.parent.parent} ({', '.join(data)}): import it in the app, or copy "
+            f"save files back into Android/data/{a.pkg}/ after the first launch.{R}")
+
+
+# ------------------------------------------------------------------ cli
+def main():
+    p = argparse.ArgumentParser(prog="phonebak", description=__doc__.split("\n\n")[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n", 1)[1])
+    p.add_argument("--serial", help="adb serial when several phones are connected")
+    p.add_argument("--model", help="read the index of this model without a phone connected")
+    sub = p.add_subparsers(dest="cmd")
+
+    def snapopt(sp):
+        sp.add_argument("--snapshot", type=int, help="snapshot number (default: latest)")
+
+    def fileopts(sp):
+        sp.add_argument("--kind", nargs="+", choices=["image", "video", "music", "sound", "document", "archive",
+                                                      "apk", "other"], help="file types")
+        sp.add_argument("--min-size", type=parse_size, help="e.g. 10M")
+        sp.add_argument("--path", help="only paths containing this text")
+        sp.add_argument("--older", type=int, metavar="DAYS", help="modified more than DAYS ago")
+        sp.add_argument("--sort", choices=["size", "date"], default="size")
+        sp.add_argument("--all-areas", action="store_true", help="include Android/data and Android/obb")
+
+    sub.add_parser("index", help="snapshot files, apps and tabs").set_defaults(fn=cmd_index)
+    sp = sub.add_parser("backup", help="index + back up app data (not APKs)")
+    sp.add_argument("--adb-backup", action="store_true",
+                    help="also try adb backup for app-internal data (needs a tap and password on the phone)")
+    sp.add_argument("--renpy", action="store_true",
+                    help="open Ren'Py games whose saves adb can't read, so they export them (takes ~20s per game)")
+    sp.add_argument("--only", nargs="+", metavar="PKG", help="with --renpy: only these packages")
+    sp.add_argument("--max-file", type=parse_size, default=50 << 20, help="skip bigger files (default 50M)")
+    sp.set_defaults(fn=cmd_backup)
+    sp = sub.add_parser("summary", help="overview of the latest snapshot")
+    snapopt(sp)
+    sp.set_defaults(fn=cmd_summary)
+    sp = sub.add_parser("files", help="list files")
+    snapopt(sp)
+    fileopts(sp)
+    sp.add_argument("--limit", type=int, default=50)
+    sp.add_argument("--tsv", action="store_true")
+    sp.set_defaults(fn=cmd_files)
+    sp = sub.add_parser("apps", help="list apps and games")
+    snapopt(sp)
+    sp.add_argument("--games", action="store_true")
+    sp.add_argument("--sideloaded", action="store_true")
+    sp.add_argument("--unused", type=int, metavar="DAYS", help="not used in DAYS days")
+    sp.add_argument("--tsv", action="store_true")
+    sp.set_defaults(fn=cmd_apps)
+    sp = sub.add_parser("tabs", help="Firefox tabs of the phone")
+    snapopt(sp)
+    sp.add_argument("--tsv", action="store_true")
+    sp.set_defaults(fn=cmd_tabs)
+    sp = sub.add_parser("diff", help="compare two snapshots")
+    sp.add_argument("a", nargs="?", type=int)
+    sp.add_argument("b", nargs="?", type=int)
+    sp.add_argument("--limit", type=int, default=30)
+    sp.set_defaults(fn=cmd_diff)
+    sub.add_parser("snapshots", help="list snapshots").set_defaults(fn=cmd_snapshots)
+    sp = sub.add_parser("saves", help="which games' saves are backed up, and which adb can't reach")
+    snapopt(sp)
+    sp.add_argument("--engine", choices=[e for e, _ in ENGINES], help="only games made with this engine")
+    sp.add_argument("--all", action="store_true", help="every app, not only games")
+    sp.set_defaults(fn=cmd_saves)
+    sp = sub.add_parser("reinstall", help="install an archived app's saved APK (no args: list them)")
+    sp.add_argument("pkg", nargs="?")
+    sp.add_argument("--version", help="saved version folder name (default: newest)")
+    sp.set_defaults(fn=cmd_reinstall)
+    sp = sub.add_parser("review", help="mark files (or apps) to keep/archive/delete")
+    sp.add_argument("what", nargs="?", choices=["files", "apps"], default="files")
+    fileopts(sp)
+    sp.add_argument("--undecided", action="store_true", help="hide items already marked")
+    sp.set_defaults(fn=cmd_review)
+    sp = sub.add_parser("apply", help="carry out pending decisions")
+    sp.add_argument("--yes", action="store_true", help="don't ask for confirmation")
+    sp.add_argument("--dry-run", action="store_true", help="only show what would happen")
+    sp.add_argument("--original-videos", action="store_true",
+                    help="archive videos byte-for-byte instead of trying HEVC CRF 22")
+    sp.set_defaults(fn=cmd_apply)
+    # internal helpers used by the fzf review
+    sp = sub.add_parser("_list")
+    sp.add_argument("what")
+    sp.set_defaults(fn=cmd_list)
+    sp = sub.add_parser("_mark")
+    sp.add_argument("action")
+    sp.add_argument("targets", nargs="*")
+    sp.set_defaults(fn=cmd_mark)
+    sp = sub.add_parser("_preview")
+    sp.add_argument("target")
+    sp.set_defaults(fn=cmd_preview)
+    sp = sub.add_parser("_open")
+    sp.add_argument("target")
+    sp.set_defaults(fn=cmd_open)
+
+    a = p.parse_args()
+    if not a.cmd:
+        p.print_help()
+        return
+    try:
+        a.fn(a)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        pass
+
+
+if __name__ == "__main__":
+    main()
