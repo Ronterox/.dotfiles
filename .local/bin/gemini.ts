@@ -2,6 +2,9 @@
 /**
  * gemini.ts — ask Gemini from the terminal using your Firefox Google session.
  *
+ * Gemini runs in Playwright's headless Chromium (about 30% lighter than
+ * headless Firefox); its Google cookies are imported from your Firefox.
+ *
  *   gemini.ts "Explain quicksort in two sentences"
  *   echo "summarize: ..." | gemini.ts -
  *   gemini.ts --list                     # recent chats: id + title
@@ -35,7 +38,12 @@ import { join } from "node:path";
 
 const HOME = homedir();
 const CACHE_DIR = join(process.env.XDG_CACHE_HOME || join(HOME, ".cache"), "gemini-cli");
-const DEFAULT_PROFILE = join(CACHE_DIR, "firefox");
+const DEFAULT_PROFILE = join(CACHE_DIR, "chromium");
+/** Firefox profile used only by --login: you sign in there, then its cookies
+ *  are imported into the Chromium profile. */
+const LOGIN_PROFILE = join(CACHE_DIR, "firefox");
+/** Present once Google cookies have been imported into a Chromium profile. */
+const SEED_MARKER = ".gemini-seeded";
 const MCP_PROFILE = join(HOME, ".cache", "playwright-mcp-firefox-gemini");
 const BROWSER_CACHE = join(HOME, ".cache", "ms-playwright");
 const ORIGIN = "https://gemini.google.com";
@@ -77,6 +85,7 @@ type Options = {
   markdown: boolean;
   pretty: boolean;
   chatFile?: string;
+  cookieSource?: string;
   logSink?: (msg: string) => void;
 };
 
@@ -162,10 +171,13 @@ Background browser:
 
 Other:
       --headed        Show the browser window
-      --login         Open a headed browser, sign in, save the session, exit
-      --reseed        Re-copy cookies/key DB from Firefox or the MCP profile
-  -p, --profile DIR   Profile directory (default: ${DEFAULT_PROFILE})
-  -e, --executable P  Firefox executable (default: newest ~/.cache/ms-playwright/firefox-*)
+      --login         Sign in to Google in a Firefox window, then import that
+                      session into Chromium, exit
+      --reseed        Re-import Google cookies from Firefox (your Firefox profiles,
+                      the MCP profile, or the --login profile), exit
+  -p, --profile DIR   Chromium profile directory (default: ${DEFAULT_PROFILE})
+  -e, --executable P  Chromium executable (default: Playwright's headless Chromium,
+                      downloaded on first use)
   -t, --timeout SEC   Answer timeout in seconds (default: 180)
   -v, --verbose       Progress + timings on stderr
   -h, --help          Show this help
@@ -183,7 +195,7 @@ function parseArgs(argv: string[]): Options {
     login: false,
     reseed: false,
     profile: process.env.GEMINI_PROFILE || DEFAULT_PROFILE,
-    executable: process.env.GEMINI_FIREFOX,
+    executable: process.env.GEMINI_CHROMIUM,
     timeoutMs: ANSWER_TIMEOUT_MS,
     list: false,
     last: false,
@@ -252,7 +264,7 @@ function parseArgs(argv: string[]): Options {
     }
   }
   opts.question = parts.join(" ").trim();
-  if (!opts.question && !opts.login && !opts.list && !opts.search && !opts.serve && !opts.stopServer && !opts.clearCache && !opts.status && !opts.transcript) {
+  if (!opts.question && !opts.login && !opts.reseed && !opts.list && !opts.search && !opts.serve && !opts.stopServer && !opts.clearCache && !opts.status && !opts.transcript) {
     if (!process.stdin.isTTY) opts.question = readFileSync(0, "utf8").trim();
     if (!opts.question && !opts.session && !opts.last) usage(1);
   }
@@ -321,26 +333,8 @@ function cookieCountWhere(dir: string, where: string): number {
   }
 }
 
-function googleCookieCount(dir: string): number {
-  return cookieCountWhere(dir, "host like '%google.com%'");
-}
-
 function hasAuthCookies(dir: string): boolean {
   return cookieCountWhere(dir, "host = '.google.com' and name in ('SID','__Secure-1PSID')") !== 0;
-}
-
-function copySession(src: string, dst: string): void {
-  mkdirSync(dst, { recursive: true, mode: 0o700 });
-  chmodSync(dst, 0o700);
-  copyCookies(join(src, "cookies.sqlite"), join(dst, "cookies.sqlite"));
-  for (const f of ["key4.db", "cert9.db", "pkcs11.txt"]) {
-    const from = join(src, f);
-    if (existsSync(from)) {
-      copyFileSync(from, join(dst, f));
-      chmodSync(join(dst, f), 0o600);
-    }
-  }
-  chmodSync(join(dst, "cookies.sqlite"), 0o600);
 }
 
 /** Firefox profiles from profiles.ini, default first. */
@@ -354,30 +348,65 @@ function firefoxProfiles(): string[] {
   return [...new Set([...defaults, ...paths])].map((p) => (p.startsWith("/") ? p : join(base, p)));
 }
 
-function seedProfile(dir: string, opts: Options): void {
-  // Our profile dir is disposable cache: stale web storage (accounts.google.com)
-  // can shadow freshly copied cookies, so start from an empty directory.
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  for (const entry of readdirSync(dir)) rmSync(join(dir, entry), { recursive: true, force: true });
-
-  const candidates = [process.env.GEMINI_COOKIE_SOURCE, MCP_PROFILE, ...firefoxProfiles()].filter(
-    (p): p is string => !!p && existsSync(p)
+/** The Firefox profile to take Google cookies from: the first one signed in. */
+function cookieSource(): string {
+  const candidates = [process.env.GEMINI_COOKIE_SOURCE, ...firefoxProfiles(), MCP_PROFILE, LOGIN_PROFILE].filter(
+    (p): p is string => !!p && hasSession(p)
   );
-  const usable = candidates.filter(hasSession);
-  // Prefer the first source that actually carries Google auth cookies; cookie
-  // volume alone is misleading (extra jars can shadow the signed-in partition).
-  const source = usable.find(hasAuthCookies) ?? usable[0];
-
+  // Prefer a source that actually carries Google auth cookies; cookie volume
+  // alone is misleading (extra jars can shadow the signed-in partition).
+  const source = candidates.find(hasAuthCookies) ?? candidates[0];
   if (!source) {
-    throw new Error("No Firefox session found to seed from.\nLog into Google in Firefox first, or run: gemini.ts --login");
+    throw new Error("No Firefox session found to copy Google cookies from.\nLog into Google in Firefox first, or run: gemini.ts --login");
   }
-  log(opts, `seeding ${dir} from ${source} (${googleCookieCount(source)} google cookies)`);
-  copySession(source, dir);
+  return source;
+}
+
+/** Google cookies of a Firefox profile, in Playwright's format. */
+function firefoxGoogleCookies(dir: string): any[] {
+  const tmp = join(tmpdir(), `gemini-cookies-${process.pid}-${Math.random().toString(36).slice(2)}.sqlite`);
+  try {
+    copyCookies(join(dir, "cookies.sqlite"), tmp);
+    const db = new Database(tmp, { readonly: true });
+    const rows = db
+      .query("select name, value, host, path, expiry, isSecure, isHttpOnly, sameSite from moz_cookies where host like '%google.com'")
+      .all() as any[];
+    db.close();
+    return rows.map((r) => {
+      const secure = !!r.isSecure;
+      const sameSite = ["None", "Lax", "Strict"][r.sameSite] ?? "Lax";
+      return {
+        name: r.name,
+        value: r.value,
+        domain: r.host,
+        path: r.path || "/",
+        // Newer Firefox stores expiry in milliseconds.
+        expires: r.expiry > 1e11 ? Math.floor(r.expiry / 1000) : r.expiry,
+        secure,
+        httpOnly: !!r.isHttpOnly,
+        // Chromium rejects SameSite=None without Secure.
+        sameSite: sameSite === "None" && !secure ? "Lax" : sameSite,
+      };
+    });
+  } finally {
+    rmSync(tmp, { force: true });
+    rmSync(tmp + "-wal", { force: true });
+    rmSync(tmp + "-shm", { force: true });
+  }
+}
+
+/** Replace the context's cookies with the Google cookies from Firefox. */
+async function seedCookies(context: any, opts: Options, source = cookieSource(), mark = true): Promise<void> {
+  const cookies = firefoxGoogleCookies(source);
+  await context.clearCookies();
+  await context.addCookies(cookies);
+  if (mark) writeFileSync(join(opts.profile, SEED_MARKER), `${source}\n${new Date().toISOString()}\n`, { mode: 0o600 });
+  log(opts, `imported ${cookies.length} Google cookies from ${source}`);
 }
 
 function ensureProfile(opts: Options): void {
   mkdirSync(opts.profile, { recursive: true, mode: 0o700 });
-  if (opts.reseed || !hasSession(opts.profile)) seedProfile(opts.profile, opts);
+  chmodSync(opts.profile, 0o700);
 }
 
 /** One daemon per profile, addressed by a unix socket in the cache dir. */
@@ -550,9 +579,9 @@ function formatIdleLeft(info: any): string {
   return `${Math.ceil(info.idleLeftMs / 1000)}s`;
 }
 
-function firefoxPidFor(profile: string): number | null {
+function browserPidFor(profile: string): number | null {
   try {
-    const out = Bun.spawnSync(["pgrep", "-f", `firefox.*${profile}`], { stdout: "pipe" });
+    const out = Bun.spawnSync(["pgrep", "-of", "--", `chrom[^ ]* .*--user-data-dir=${profile}( |$)`], { stdout: "pipe" });
     const pid = Number(out.stdout.toString().trim().split("\n")[0]);
     return pid || null;
   } catch {
@@ -626,13 +655,13 @@ async function showStatus(opts: Options): Promise<void> {
       busy: info?.busy ?? 0,
       signedIn: info?.signedIn ?? null,
       pageUrl: info?.url ?? null,
-      firefoxPid: running ? firefoxPidFor(opts.profile) : null,
+      browserPid: running ? browserPidFor(opts.profile) : null,
       socket: sock,
     },
     profile: {
       path: opts.profile,
       exists: existsSync(opts.profile),
-      seeded: hasSession(opts.profile),
+      seeded: existsSync(join(opts.profile, SEED_MARKER)),
       sizeBytes: profileSize,
       size: formatBytes(profileSize),
     },
@@ -644,7 +673,7 @@ async function showStatus(opts: Options): Promise<void> {
       size: formatBytes(cache.size),
       updated: cache.exists ? formatAge(cache.ageMs) : null,
     },
-    firefoxExecutable: opts.executable ?? findFirefoxExecutable() ?? null,
+    browserExecutable: opts.executable ?? findChromiumInstall() ?? null,
     playwright: playwrightCacheDir(),
   };
 
@@ -657,7 +686,7 @@ async function showStatus(opts: Options): Promise<void> {
   const label = (s: string) => outBold(s.padEnd(19));
   console.log(label("background browser"), b.running ? outBold("running") : "stopped");
   if (b.running) {
-    console.log(label("  pid"), `${b.pid}${b.firefoxPid ? ` (firefox ${b.firefoxPid})` : ""}`);
+    console.log(label("  pid"), `${b.pid}${b.browserPid ? ` (chromium ${b.browserPid})` : ""}`);
     if (b.uptimeMs != null) console.log(label("  uptime"), formatDuration(b.uptimeMs));
     const left = formatIdleLeft(info);
     console.log(label("  idle timeout"), `${b.idleTimeoutMs / 1000}s${info ? ` (${left === "busy" ? "paused, busy" : `${left} left`})` : ""}`);
@@ -678,7 +707,7 @@ async function showStatus(opts: Options): Promise<void> {
       : "empty"
   );
   console.log(label("playwright"), data.playwright ?? "(not cached)");
-  console.log(label("firefox"), data.firefoxExecutable ?? "(not found)");
+  console.log(label("chromium"), data.browserExecutable ?? "(not installed yet; downloaded on first use)");
 }
 
 /* Session list cached on disk: resolving a title then needs no extra page load. */
@@ -747,7 +776,38 @@ function matchSessionCache(ref: string): Session | null {
   return hits.length === 1 ? hits[0] : null;
 }
 
-/** Newest Playwright Firefox build present on disk (revision-check bypassed). */
+/** Playwright's headless Chromium on disk, if it has been downloaded. */
+function findChromiumInstall(): string | undefined {
+  if (!existsSync(BROWSER_CACHE)) return undefined;
+  const rev = readdirSync(BROWSER_CACHE)
+    .filter((d) => /^chromium_headless_shell-\d+$/.test(d))
+    .sort((a, b) => Number(b.split("-")[1]) - Number(a.split("-")[1]))[0];
+  return rev ? join(BROWSER_CACHE, rev) : undefined;
+}
+
+/** Run a launch; if Playwright's browser build is missing, download it once and retry. */
+async function withBrowserInstalled<T>(what: string, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err: any) {
+    if (!/Executable doesn't exist|playwright install/i.test(String(err?.message))) throw err;
+    let version = "";
+    try {
+      version = JSON.parse(readFileSync(join(playwrightCacheDir() ?? "", "package.json"), "utf8")).version;
+    } catch {}
+    note(`downloading Playwright's ${what} (one time)...`);
+    const r = Bun.spawnSync(
+      [process.execPath, "x", "--package", `playwright${version ? `@${version}` : ""}`, "playwright", "install", what],
+      { stdout: "pipe", stderr: "pipe" }
+    );
+    if (r.exitCode !== 0) {
+      throw new Error(`Could not download ${what}: ${r.stderr.toString().trim().slice(-300)}\nRun: bunx playwright install ${what}`);
+    }
+    return await fn();
+  }
+}
+
+/** Newest Playwright Firefox build present on disk (used by --login). */
 function findFirefoxExecutable(): string | undefined {
   if (!existsSync(BROWSER_CACHE)) return undefined;
   const revs = readdirSync(BROWSER_CACHE)
@@ -1687,37 +1747,83 @@ function isErrorAnswer(text: string): boolean {
   return /encountering an error|something went wrong|having a hard time|please try (again|your request)/i.test(text);
 }
 
-async function launch(firefox: any, profile: string, opts: Options): Promise<any> {
+const VIEWPORT = { width: 1280, height: 900 };
+
+/** Persistent headless Chromium on the profile, seeded with Google cookies
+ *  from Firefox the first time (or on --reseed). */
+async function launch(pw: any, opts: Options): Promise<any> {
+  const what = opts.headed ? "chromium" : "chromium-headless-shell";
   const launchOpts = {
     headless: !opts.headed,
-    executablePath: opts.executable ?? findFirefoxExecutable(),
-    viewport: { width: 1280, height: 900 },
+    executablePath: opts.executable,
+    viewport: VIEWPORT,
+    // Left alone, the HTTP cache grows to hundreds of MB on disk.
+    args: ["--disk-cache-size=67108864"],
   };
-  try {
-    return await firefox.launchPersistentContext(profile, launchOpts);
-  } catch (err: any) {
-    if (/already running|profile.*(in use|locked)|SingletonLock/i.test(String(err?.message))) {
-      log(opts, "profile is locked, using a temporary copy");
-      const tmp = join(tmpdir(), `gemini-cli-${process.pid}-${Date.now()}`);
-      copySession(profile, tmp);
-      const ctx = await firefox.launchPersistentContext(tmp, launchOpts);
-      process.on("exit", () => Bun.spawnSync(["rm", "-rf", tmp]));
-      return ctx;
-    }
-    throw err;
+  // Headless Chromium does not lock its profile, and two browsers writing one
+  // cookie database can corrupt it: if one already runs (the daemon, during
+  // --no-server), use a throwaway context instead.
+  let context: any;
+  if (!browserPidFor(opts.profile)) {
+    context = await withBrowserInstalled(what, () => pw.chromium.launchPersistentContext(opts.profile, launchOpts));
+  } else {
+    log(opts, "profile is in use, using a temporary context");
+    const { viewport: _v, ...browserOpts } = launchOpts;
+    const browser = await pw.chromium.launch(browserOpts);
+    context = await browser.newContext({ viewport: VIEWPORT });
+    context.on("close", () => void browser.close().catch(() => {}));
+    await seedCookies(context, opts, opts.cookieSource, false);
+    return context;
   }
+  if (opts.reseed || !existsSync(join(opts.profile, SEED_MARKER))) {
+    await seedCookies(context, opts, opts.cookieSource);
+  }
+  return context;
 }
 
 async function startContext(opts: Options, t0: number): Promise<{ context: any; page: any }> {
   ensureProfile(opts);
   log(opts, "loading playwright");
-  const { firefox } = await loadPlaywright(opts);
-  log(opts, `browser executable: ${opts.executable ?? findFirefoxExecutable() ?? "(playwright default)"}`);
-  log(opts, "launching firefox");
-  const context = await launch(firefox, opts.profile, opts);
+  const pw = await loadPlaywright(opts);
+  log(opts, "launching chromium");
+  const context = await launch(pw, opts);
   log(opts, `browser ready in ${Date.now() - t0}ms`);
   const page = context.pages()[0] ?? (await context.newPage());
   return { context, page };
+}
+
+/** --login: sign in to Google in a visible Firefox window (headless Chromium
+ *  has none), then import that session into the Chromium profile. */
+async function login(opts: Options): Promise<number> {
+  await stopServer(opts);
+  const { firefox } = await loadPlaywright(opts);
+  mkdirSync(LOGIN_PROFILE, { recursive: true, mode: 0o700 });
+  const ctx = await withBrowserInstalled("firefox", () =>
+    firefox.launchPersistentContext(LOGIN_PROFILE, {
+      headless: false,
+      executablePath: findFirefoxExecutable(),
+      viewport: VIEWPORT,
+    })
+  );
+  try {
+    const page = ctx.pages()[0] ?? (await ctx.newPage());
+    await page.goto(NEW_CHAT_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
+    note("Sign in to Google in the opened window; waiting for Gemini...");
+    await page.bringToFront().catch(() => {});
+    const signedIn = await page
+      .waitForSelector('a[href*="SignOutOptions"]', { state: "attached", timeout: 300_000 })
+      .then(() => true)
+      .catch(() => false);
+    if (!signedIn) throw await loginError(page);
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+  ensureProfile(opts);
+  const pw = await loadPlaywright(opts);
+  const chromium = await launch(pw, { ...opts, headed: false, reseed: true, cookieSource: LOGIN_PROFILE });
+  await chromium.close().catch(() => {});
+  note("Session saved.");
+  return 0;
 }
 
 async function requireSignIn(page: any): Promise<void> {
@@ -1769,14 +1875,6 @@ async function runDirect(opts: Options, t0: number): Promise<number> {
     log(opts, `opening ${directUrl ?? NEW_CHAT_URL}`);
     await page.goto(directUrl ?? NEW_CHAT_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
     log(opts, `page loaded in ${Date.now() - t0}ms`);
-
-    if (opts.login) {
-      note("Sign in to Google in the opened window; waiting for Gemini...");
-      await page.bringToFront().catch(() => {});
-      if (!(await hasComposer(page, 300_000))) throw await loginError(page);
-      note("Session saved.");
-      return 0;
-    }
 
     log(opts, "waiting for composer");
     if (!(await hasComposer(page))) throw await loginError(page);
@@ -2150,9 +2248,9 @@ async function serve(opts: Options): Promise<number> {
    *  never asked to submit while it is still switching between chats. */
   const boot = async () => {
     ensureProfile(opts);
-    startupLogs.push("launching firefox");
-    const { firefox } = await loadPlaywright(opts);
-    context = await launch(firefox, opts.profile, opts);
+    startupLogs.push("launching chromium");
+    const pw = await loadPlaywright(opts);
+    context = await launch(pw, { ...opts, logSink: (msg) => void startupLogs.push(msg) });
     page = context.pages()[0] ?? (await context.newPage());
     startupLogs.push(`browser ready in ${Date.now() - t0}ms`);
   };
@@ -2176,16 +2274,15 @@ async function serve(opts: Options): Promise<number> {
 
   const onGemini = () => String(page.url()).startsWith(ORIGIN);
 
-  /** Signed-out cookies can go stale; re-seed from Firefox and reboot once. */
+  /** Signed-out cookies can go stale; re-import them from Firefox once. */
   const ensureSignedIn = async (send: (f: Frame) => void, navigate: () => Promise<void>) => {
     if (signInChecked) return;
     signInChecked = true;
     send({ t: "log", msg: "checking sign-in" });
     if (await checkSignedIn(20_000)) return;
-    send({ t: "log", msg: "profile is signed out; reseeding from Firefox cookies" });
-    await context?.close().catch(() => {});
-    seedProfile(opts.profile, opts);
-    await boot();
+    send({ t: "log", msg: "profile is signed out; importing Google cookies from Firefox" });
+    await seedCookies(context, opts);
+    await page.goto(NEW_CHAT_URL, { waitUntil: "domcontentloaded", timeout: 60_000 }).catch(() => {});
     await navigate();
     if (!(await checkSignedIn(20_000))) {
       send({ t: "log", msg: "still signed out; run gemini.ts --login" });
@@ -2363,8 +2460,8 @@ async function main(): Promise<number> {
   const opts = parseArgs(process.argv.slice(2));
   initColor(opts.color);
 
-  if (opts.login) opts.headed = true; // sign-in needs a real window
   if (opts.serve) return serve(opts);
+  if (opts.login) return login(opts);
   if (opts.stopServer) {
     await stopServer(opts);
     log(opts, "background browser stopped");
@@ -2388,6 +2485,15 @@ async function main(): Promise<number> {
 
   // A visible window or a reseed needs the profile to itself.
   if (opts.headed || opts.reseed) await stopServer(opts);
+  if (opts.reseed) {
+    // The next browser start (daemon or direct) imports the cookies again.
+    rmSync(join(opts.profile, SEED_MARKER), { force: true });
+    if (!opts.question && !opts.list && !opts.search && !opts.transcript && !opts.session && !opts.last) {
+      const source = cookieSource();
+      note(`Google cookies will be re-imported from ${source} on the next call`);
+      return 0;
+    }
+  }
 
   if (!opts.noServer && !opts.headed) {
     if (opts.serverTimeoutMs > 0) await ensureServer(opts);
