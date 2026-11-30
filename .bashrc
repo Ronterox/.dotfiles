@@ -845,49 +845,215 @@ sshproxy() {
 	autossh -L "$port:localhost:$port" "$user@$host" -N
 }
 
+# fzf with the look shared by cc's menus (a tmux popup when inside tmux).
+_cc_fzf() {
+    fzf --ansi --layout=reverse --style=full --info=inline-right \
+        --height=90% --tmux=center,90%,80% --with-shell='bash -c' \
+        --delimiter=$'\t' --with-nth=1 \
+        --pointer='▌' --marker='✓' --prompt='❯ ' --gutter=' ' --bind 'change:first' \
+        --preview-window='right,45%,wrap,<60(down,55%,wrap)' \
+        --color='fg:#bfbdb6,fg+:#e6e1cf,bg+:#1f2733,gutter:-1,query:#e6e1cf' \
+        --color='hl:#e6b450:bold,hl+:#ffb454:bold,prompt:#59c2ff,pointer:#ffb454' \
+        --color='marker:#aad94c,spinner:#e6b450,info:#5c6773,border:#2d3640' \
+        --color='label:#e6b450:bold,header:#f07178,footer:#5c6773' \
+        "$@"
+}
+
+# _cc_rows OUT GROUP COLOR "command  # description"...
+# Appends menu rows to array OUT: display, command, description, group, where-installed.
+_cc_rows() {
+    local -n _rows=$1
+    local group=$2 color=$3 e cmd desc w where glyph tone
+    shift 3
+    for e in "$@"; do
+        cmd=${e%%  # *} desc=-
+        [[ $e == *"  # "* ]] && desc=${e#*  # }
+        w=$cmd
+        while [[ $w =~ ^[A-Za-z_][A-Za-z0-9_]*=[^\ ]*\ (.*) ]]; do w=${BASH_REMATCH[1]}; done
+        w=${w%% *}
+        case $(type -t "$w") in
+            alias) where="alias → ${BASH_ALIASES[$w]}" ;;
+            function) where="shell function" ;;
+            file) where=$(type -P "$w") ;;
+            *) where=missing ;;
+        esac
+        if [[ $where == missing ]]; then glyph=$'\e[38;5;240m○' tone=$'\e[38;5;240m'
+        else glyph=$'\e[38;5;'"$color"'m●' tone=""; fi
+        printf -v e '%s \e[38;5;%sm%-8s\e[0m %s%-46s\e[0m  \e[38;5;244m%s\e[0m' \
+            "$glyph" "$color" "$group" "$tone" "$cmd" "${desc/#-/}"
+        _rows+=("$e"$'\t'"$cmd"$'\t'"$desc"$'\t'"$group"$'\t'"$where")
+    done
+}
+
+# _cc_recall FILE [any] - the value saved for $PWD in FILE; with "any", fall back to the newest one.
+_cc_recall() {
+    awk -F'\t' -v d="$PWD" -v any="${2-}" '$1 == d {v = $2; hit = 1} {newest = $2}
+        END {print hit ? v : (any ? newest : "")}' "$1" 2>/dev/null
+}
+
+# _cc_remember FILE VALUE - save VALUE for $PWD in FILE, as its newest line.
+_cc_remember() {
+    mkdir -p "${1%/*}"
+    { awk -F'\t' -v d="$PWD" '$1 != d' "$1" 2>/dev/null; printf '%s\t%s\n' "$PWD" "$2"; } > "$1.tmp" &&
+        mv "$1.tmp" "$1"
+}
+
+# _cc_plugins COMMAND - menu of aiplugs plugins for COMMAND; prints the picks comma-separated.
+# Remembers the last pick per directory and preselects it. Fails on esc.
+_cc_plugins() {
+    local state=${XDG_STATE_HOME:-$HOME/.local/state}/aiplugs/cc-last
+    local last name def out start="" i=1
+    local -a rows=()
+    printf -v out '\e[38;5;240m%-22s\e[0m \e[38;5;244m%s\e[0m' none 'launch without MCP servers'
+    rows+=("$out"$'\t\t''launch without MCP servers')
+    last=$(_cc_recall "$state")
+    while IFS=$'\t' read -r name def; do
+        ((++i))
+        printf -v out '\e[38;5;114m%-22s\e[0m \e[38;5;244m%s\e[0m' "$name" "$def"
+        rows+=("$out"$'\t'"$name"$'\t'"$def")
+        [[ ,$last, == *,"$name",* ]] && start+="pos($i)+toggle+"
+    done < <(aiplugs list)
+
+    # shellcheck disable=SC2016  # expanded by fzf's preview shell
+    out=$(printf '%s\n' "${rows[@]}" | CC_CMD=$1 _cc_fzf --multi \
+        --list-label=' mcp plugins ' --input-label=" $1 " --preview-label=' enter runs ' \
+        ${last:+--header "last used here: $last"} \
+        --footer='tab toggle · ctrl-a all · enter launch · esc back' \
+        ${start:+--bind "load:${start}first"} \
+        --bind 'ctrl-a:toggle-all' \
+        --preview 'if [[ -n {2} ]]; then printf "\e[1;38;5;114m◆ %s\e[0m\n\e[38;5;244m%s\e[0m\n\n" {2} {3}
+                   else printf "\e[38;5;244mlaunch without MCP servers\e[0m\n\n"; fi
+                   a=(); for p in {+2}; do [[ -n $p ]] && a+=(-p "$p"); done
+                   aiplugs -n "${a[@]}" -- $CC_CMD | sed "s/\x27 \x27/\x27\n  \x27/g"') || return 1
+    out=$(cut -f2 <<< "$out" | grep -v '^$' | paste -sd, -)
+    _cc_remember "$state" "$out"
+    printf '%s\n' "$out"
+}
+
+# cc - pick an AI CLI, then the MCP plugins (aiplugs) to switch on for it.
+#   cc [ARGS...]        ARGS go to the chosen CLI
+#   AIPLUGS=a,b cc      skip the plugin menu and use these
+# Entries are "command  # description".
 cc() { # Claude code
-    local cli
-    local -a kilocli occli claudecli pros llamama locallm industry funny allofthem launch
-    # TODO: Should definitely add installation methdos for when missing
-    # TODO: Should add description preview
-    kilocli=("kilo" "kilo serve --port 11634 --print-logs")
-
-	deepseek=("dsh --profile tui" "dsh web")
+    local -a kilocli occli claudecli deepseek llamama locallm industry funny rows launch alias_words
+    # TODO: Should definitely add installation methods for when missing
+    kilocli=(
+        "kilo  # Kilo Code CLI"
+        "kilo serve --port 11634 --print-logs  # Kilo Code headless server on :11634"
+    )
+    deepseek=(
+        "dsh --profile tui  # DeepSeek dsh, terminal UI"
+        "dsh web  # DeepSeek dsh, web UI"
+    )
     occli=(
-		"opencode" "opencode --omo" "opencode web --mdns"
-		"opencode mini" "opencode mini --continue"
-		"opencode-mini-interceptor" "opencode-mini-interceptor --continue"
-		"ocm -u" "ocm -u --continue"
-	)
+        "opencode  # OpenCode, full TUI"
+        "opencode --omo  # OpenCode with oh-my-openagent"
+        "opencode web --mdns  # OpenCode web UI, advertised over mDNS"
+        "opencode mini  # OpenCode minimal interface"
+        "opencode mini --continue  # OpenCode mini, resume the last session"
+        "opencode-mini-interceptor  # OpenCode mini, /upgrade swaps to the full TUI"
+        "opencode-mini-interceptor --continue  # same, resume the last session"
+        "ocm -u  # OpenCode mini, reopens in the full TUI on exit"
+        "ocm -u --continue  # same, resume the last session"
+    )
     claudecli=(
-		"clother-minimax --yolo --model MiniMax-3.0"
-		"clother-zai --yolo"
-		"clother-native --yolo"
-		"clother-ollama --yolo"
-		"HTTPS_PROXY=http://127.0.0.1:8080 NODE_EXTRA_CA_CERTS=~/.mitmproxy/mitmproxy-ca-cert.pem clother-native --yolo"
-	)
-
-    pros=("${kilocli[@]}" "${occli[@]}" "${claudecli[@]}" "${deepseek[@]}")
-
-    mapfile -t llamama < <(
+        "clother-minimax --yolo --model MiniMax-3.0  # Claude Code on MiniMax 3.0"
+        "clother-zai --yolo  # Claude Code on Z.ai GLM"
+        "clother-native --yolo  # Claude Code, Anthropic account"
+        "clother-ollama --yolo  # Claude Code on local Ollama models"
+        "HTTPS_PROXY=http://127.0.0.1:8080 NODE_EXTRA_CA_CERTS=~/.mitmproxy/mitmproxy-ca-cert.pem clother-native --yolo  # Claude Code through mitmproxy on :8080"
+    )
+    local l m
+    while IFS= read -r l; do
+        m=${l#* -hf } m=${m%% *}
+        llamama+=("$l  # llama.cpp ${l%% *} · ${m#*/}")
+    done < <(
         lcli ggml-org/gemma-3-1b-it-GGUF 16384
         lcli ggml-org/gemma-4-E2B-it-GGUF 4096
         lcli unsloth/Qwen3.5-0.8B-GGUF 16384
     )
+    locallm=("ollama  # Ollama" "lms  # LM Studio CLI" "lm-studio  # LM Studio app" "${llamama[@]}")
+    industry=(
+        "kimi  # Moonshot Kimi CLI"
+        "gemini  # Gemini CLI wrapper"
+        "codex --yolo  # OpenAI Codex, no approval prompts"
+        "copilot  # GitHub Copilot CLI"
+        "agy --dangerously-skip-permissions  # Google Antigravity, no permission prompts"
+    )
+    funny=(
+        "aider  # Aider pair programming" "pi  # pi coding agent" "droid  # Factory Droid"
+        "cline  # Cline CLI" "aichat  # aichat all-in-one LLM CLI"
+        "deepseek-tui  # DeepSeek TUI" "kiro-cli  # Kiro CLI"
+    )
 
-    locallm=("ollama" "lms" "lm-studio" "${llamama[@]}")
+    _cc_rows rows industry 75 "${industry[@]}"
+    _cc_rows rows claude 209 "${claudecli[@]}"
+    _cc_rows rows opencode 80 "${occli[@]}"
+    _cc_rows rows kilo 141 "${kilocli[@]}"
+    _cc_rows rows deepseek 33 "${deepseek[@]}"
+    _cc_rows rows local 114 "${locallm[@]}"
+    _cc_rows rows extras 176 "${funny[@]}"
 
-    industry=("kimi" "gemini --yolo" "codex --yolo" "copilot" "agy --dangerously-skip-permissions")
-    funny=("aider" "pi" "droid" "cline" "aichat" "deepseek-tui" "kiro-cli")
+    # shellcheck disable=SC2016  # expanded by fzf's preview shell
+    local preview='printf "\e[1m%s\e[0m\n\e[38;5;244m%s\e[0m\n\n" {2} {3}
+        printf "\e[38;5;244m%-10s\e[0m%s\n" group {4}
+        if [[ {5} == missing ]]; then printf "\e[38;5;244m%-10s\e[38;5;203m✗ not installed\e[0m\n" binary
+        else printf "\e[38;5;244m%-10s\e[0m%s\n" binary {5}; fi
+        if f=$(aiplugs flavor {2}); then
+            printf "\e[38;5;244m%-10s\e[38;5;114m◆ yes, via aiplugs (%s)\e[0m\n" plugins "$f"
+            last=$(awk -F"\t" -v d="$PWD" "\$1 == d {v = \$2} END {print v}" "${XDG_STATE_HOME:-$HOME/.local/state}/aiplugs/cc-last" 2>/dev/null)
+            printf "\e[38;5;244m%-10s\e[0m%s\n" "last here" "${last:-none}"
+            printf "\n\e[38;5;244mavailable\e[0m\n"; aiplugs list | cut -f1 | sed "s/^/  \x1b[38;5;114m◆\x1b[0m /"
+        else printf "\e[38;5;244m%-10s\e[38;5;240mno MCP plugin support\e[0m\n" plugins; fi'
 
-    allofthem=("${industry[@]}" "${pros[@]}" "${locallm[@]}" "${funny[@]}")
+    # Start on the agent last launched here, else the newest launched anywhere.
+    local agent_state=${XDG_STATE_HOME:-$HOME/.local/state}/aiplugs/cc-agent last_agent i
+    local -a jump=()
+    last_agent=$(_cc_recall "$agent_state" any)
+    for i in "${!rows[@]}"; do
+        [[ -n $last_agent && ${rows[i]#*$'\t'} == "$last_agent"$'\t'* ]] && { jump=(--bind "load:pos($((i + 1)))"); break; }
+    done
 
-    cli=$(gum filter "${allofthem[@]}")
-    [[ -z $cli ]] && return
-    echo "Launching: $cli $*..."
-    IFS=$' \t\n' read -r -a launch <<< "$cli"
-    "${launch[@]}" "$@"
+    local row cmd desc group where plugs="" notice=""
+    while :; do
+        row=$(printf '%s\n' "${rows[@]}" | _cc_fzf "${jump[@]}" \
+            --list-label=' agents ' --input-label=' cc ' --preview-label=' details ' \
+            ${notice:+--header "$notice"} \
+            --footer='enter launch · esc quit    ● installed  ○ missing' \
+            --preview "$preview") || return 0
+        IFS=$'\t' read -r _ cmd desc group where <<< "$row"
+        if [[ $where == missing ]]; then
+            notice="✗ ${cmd%% *} is not installed"
+            continue
+        fi
+        plugs=""
+        if aiplugs flavor "$cmd" >/dev/null; then
+            if [[ -n ${AIPLUGS+x} ]]; then plugs=$AIPLUGS
+            else plugs=$(_cc_plugins "$cmd") || { notice=""; continue; }
+            fi
+        fi
+        break
+    done
+    _cc_remember "$agent_state" "$cmd"
+
+    read -r -a launch <<< "$cmd"
+    if [[ -n ${BASH_ALIASES[${launch[0]}]-} ]]; then
+        read -r -a alias_words <<< "${BASH_ALIASES[${launch[0]}]}"
+        launch=("${alias_words[@]}" "${launch[@]:1}")
+    fi
+
+    printf '\e[1;38;5;214m▶\e[0m %s' "$cmd"
+    [[ -n $plugs ]] && printf '  \e[38;5;114m◆ %s\e[0m' "$plugs"
+    (($#)) && printf '  \e[38;5;244m%s\e[0m' "$*"
+    printf '\n'
+    if [[ $(type -t "${launch[0]}") == function ]]; then
+        "${launch[@]}" "$@"
+    else
+        AIPLUGS="" aiplugs ${plugs:+-p "$plugs"} -- "${launch[@]}" "$@"
+    fi
 }
+
+ccr() { echo ; }
 
 # opencode() {
 #     local cfg plg tmp plugins

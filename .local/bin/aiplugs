@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# aiplugs - switch MCP servers on for one AI CLI session, without touching config files.
+#
+#   aiplugs list                                   show the plugins defined below
+#   aiplugs flavor CMD [ARGS...]                   print claude|codex|opencode, or fail if unsupported
+#   aiplugs [-p NAME[,NAME...]]... [-n] [--] CMD [ARGS...]
+#   AIPLUGS=playwright aiplugs CMD [ARGS...]       same, plugins from the environment
+#
+#   -p, --plug NAME   enable a plugin (repeatable, or comma-separated)
+#   -n, --dry-run     print the final command instead of running it
+#
+# CMD decides how the plugins are injected:
+#   claude*, clother*   --mcp-config=<json>
+#   codex*              -c mcp_servers.NAME.<key>=<toml>
+#   opencode*, ocm      OPENCODE_CONFIG_CONTENT=<json> + --standalone
+#                       (the shared background service ignores a client's env)
+# Leading VAR=value words in CMD are exported (VAR=~/x expands ~), so "HTTPS_PROXY=... clother-native" works.
+# With no plugins selected, CMD runs untouched.
+set -euo pipefail
+
+# ── Plugins ─────────────────────────────────────────────────────────────────
+# name -> the MCP server's command line (stdio), or an http(s):// URL (remote).
+# Leading KEY=value words become the server's env. A leading ~ expands to $HOME.
+# Words split on whitespace; quoting inside a definition is not supported.
+# Names: letters, digits, _ and -.
+declare -A PLUGINS=(
+    [playwright]="bunx @playwright/mcp@latest --browser chrome"
+    [playwright-firefox]="bunx @playwright/mcp@latest --browser firefox --user-data-dir ~/.cache/playwright-mcp-firefox-gemini"
+)
+
+die() { printf 'aiplugs: %s\n' "$*" >&2; exit 1; }
+
+usage() { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0"; }
+
+# Neutral spec for one plugin: {"command","args","env"} or {"url","env"}.
+plugin_spec() {
+    local name=$1 words
+    read -r -a words <<< "${PLUGINS[$name]}"
+    words=("${words[@]/#\~/$HOME}")
+    jq -n --arg name "$name" '
+        $ARGS.positional as $w
+        | ($w | map(test("^[A-Za-z_][A-Za-z0-9_]*=")) | index(false)) as $i
+        | if $i == null then error("plugin \($name) has no command") else . end
+        | ($w[:$i] | map(capture("^(?<key>[^=]+)=(?<value>.*)$")) | from_entries) as $env
+        | $w[$i:] as $cmd
+        | if $cmd[0] | test("^https?://") then {url: $cmd[0]}
+          else {command: $cmd[0], args: $cmd[1:]} end
+        | .env = $env' --args -- "${words[@]}"
+}
+
+# Which CLI family a program belongs to.
+flavor_of() {
+    case ${1##*/} in
+        claude*|clother*) echo claude ;;
+        codex*) echo codex ;;
+        opencode*|ocm) echo opencode ;;
+        *) return 1 ;;
+    esac
+}
+
+main() {
+    local -a names=() more=() cmd=() inject=()
+    local dry=false
+
+    [[ ${1-} == flavor ]] && {
+        shift
+        local -a w
+        read -r -a w <<< "$*"   # accepts the command as one string or as words
+        local i=0
+        while [[ ${w[i]-} =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do ((++i)); done
+        flavor_of "${w[i]-}"
+        return
+    }
+
+    [[ ${1-} == list ]] && {
+        local n
+        for n in $(printf '%s\n' "${!PLUGINS[@]}" | sort); do
+            printf '%s\t%s\n' "$n" "${PLUGINS[$n]}"
+        done
+        return
+    }
+
+    [[ -n ${AIPLUGS-} ]] && IFS=', ' read -r -a names <<< "$AIPLUGS"
+    while (($#)); do
+        case $1 in
+            -p|--plug) (($# > 1)) || die "$1 needs a name"; IFS=, read -r -a more <<< "$2"; names+=("${more[@]}"); shift 2 ;;
+            --plug=*) IFS=, read -r -a more <<< "${1#*=}"; names+=("${more[@]}"); shift ;;
+            -n|--dry-run) dry=true; shift ;;
+            -h|--help) usage; return ;;
+            --) shift; break ;;
+            -*) die "unknown option '$1' (see aiplugs --help)" ;;
+            *) break ;;
+        esac
+    done
+    (($#)) || { usage >&2; exit 2; }
+    cmd=("$@")
+
+    # Leading VAR=value words are environment, not the program.
+    local at=0
+    while ((at < ${#cmd[@]})) && [[ ${cmd[at]} =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do
+        cmd[at]=${cmd[at]/=\~\//=$HOME/}
+        export "${cmd[at]}"
+        ((++at))
+    done
+    ((at < ${#cmd[@]})) || die "no command after the environment assignments"
+    local -a env_words=("${cmd[@]:0:at}")
+    cmd=("${cmd[@]:at}")
+
+    # Drop empties and duplicates, keep order.
+    local -A seen=()
+    local -a plugs=()
+    local n
+    for n in "${names[@]}"; do
+        [[ -z $n || -n ${seen[$n]-} ]] && continue
+        [[ $n =~ ^[A-Za-z0-9_-]+$ ]] || die "bad plugin name '$n'"
+        [[ -n ${PLUGINS[$n]-} ]] || die "unknown plugin '$n' (known: ${!PLUGINS[*]})"
+        seen[$n]=1
+        plugs+=("$n")
+    done
+
+    if ((${#plugs[@]})); then
+        local flavor specs=()
+        flavor=$(flavor_of "${cmd[0]}") || die "don't know how to add MCP servers to '${cmd[0]}' (supported: claude*, clother*, codex*, opencode*, ocm)"
+        for n in "${plugs[@]}"; do
+            specs+=("$(jq -n --arg n "$n" --argjson s "$(plugin_spec "$n")" '{($n): $s}')")
+        done
+        local all
+        all=$(printf '%s\n' "${specs[@]}" | jq -s 'add')
+
+        case $flavor in
+            claude)
+                inject=("--mcp-config=$(jq -c '{mcpServers: map_values(
+                    if .url then {type: "http", url}
+                    else {type: "stdio", command, args, env} end)}' <<< "$all")")
+                ;;
+            codex)
+                mapfile -t inject < <(jq -r 'to_entries[] | .key as $k | .value
+                    | (if .url then ["url=\(.url | tojson)"]
+                       else ["command=\(.command | tojson)", "args=\(.args | tojson)"] end)
+                      + (if .env == {} then [] else
+                          ["env={\(.env | to_entries | map("\(.key)=\(.value | tojson)") | join(","))}"] end)
+                    | .[] | "-c", "mcp_servers.\($k).\(.)"' <<< "$all")
+                ;;
+            opencode)
+                local oc
+                oc=$(jq -c '{mcp: {servers: map_values(
+                    if .url then {type: "remote", url}
+                    else {type: "local", command: ([.command] + .args)}
+                         + (if .env == {} then {} else {environment: .env} end) end)}}' <<< "$all")
+                [[ -n ${OPENCODE_CONFIG_CONTENT-} ]] &&
+                    oc=$(jq -cn --argjson a "$OPENCODE_CONFIG_CONTENT" --argjson b "$oc" '$a * $b')
+                export OPENCODE_CONFIG_CONTENT=$oc
+                env_words+=("OPENCODE_CONFIG_CONTENT=$oc")
+                inject=(--standalone)
+                ;;
+        esac
+        # Flags go right after the program so they bind to it, not to a prompt or subcommand.
+        cmd=("${cmd[0]}" "${inject[@]}" "${cmd[@]:1}")
+    fi
+
+    if $dry; then
+        local -a out=("${env_words[@]}" "${cmd[@]}")
+        printf '%s\n' "${out[*]@Q}"
+        return
+    fi
+    exec "${cmd[@]}"
+}
+
+main "$@"
