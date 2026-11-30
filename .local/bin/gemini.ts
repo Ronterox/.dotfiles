@@ -1746,7 +1746,9 @@ async function askWithRetry(page: any, question: string, opts: Options, t0: numb
 }
 
 function isErrorAnswer(text: string): boolean {
-  return /encountering an error|something went wrong|having a hard time|please try (again|your request)/i.test(text);
+  // Gemini's canned failures: a short reply that opens with one of them.
+  const t = text.trim();
+  return t.length < 200 && /^(?:(?:sorry|hmm|oops)[,.!]?\s*)?(?:I seem to be encountering an error|I encountered an error|I'm having a hard time|something went wrong)/i.test(t);
 }
 
 const VIEWPORT = { width: 1280, height: 900 };
