@@ -1201,6 +1201,60 @@ tmux-send-cmd() {
 
 send() { tmux-send-cmd "$@" "$0 $*"; }
 
+# tmuxcap [-p] [capture-pane flags]  e.g. tmuxcap -S -   (full scrollback)
+# Print every pane of this session except the one you're in, each under a banner.
+# Runs of 2+ blank lines inside a pane collapse to a ┄ line.
+# On a terminal the banner is a colored bar; into a file or pipe it is plain
+# text framed by ═ rules, so  tmuxcap > panes.txt  stays readable anywhere.
+#   -p  pick per pane, like git add -p: an fzf menu with a live preview.
+#       ↑↓ choose view (screen as it is now) / head / tail, type N for head/tail
+#       (of the whole scrollback), Enter keeps it, Esc skips the pane.
+tmuxcap() {
+    local pick="" p title width=${COLUMNS:-$(tput cols 2>/dev/null || echo 80)} rule
+    [ "$1" = -p ] && { pick=1; shift; }
+
+    # Per pane: view = the screen now, hist = whole scrollback minus trailing blanks
+    local d m n out
+    d=$(mktemp -d)
+    local slice='case $m in
+        view) cat "$d/view" ;;
+        head) head -n "$n" "$d/hist" ;;
+        tail) tail -n "$n" "$d/hist" ;;
+    esac'
+
+    for p in $(tmux list-panes -s -F '#{pane_id}' | grep -vx "$TMUX_PANE"); do
+        title=$(tmux display -p -t "$p" ' #{window_index}.#{pane_index}  #{window_name} · #{pane_current_command} · #{pane_current_path} ')
+        title=${title//$HOME/\~}
+        tmux capture-pane -p -J -t "$p" "$@" > "$d/view"
+        tmux capture-pane -p -J -S - -t "$p" | awk '{l[NR] = $0} NF {last = NR} END {for (i = 1; i <= last; i++) print l[i]}' > "$d/hist"
+
+        m=view n=20
+        if [ "$pick" ]; then
+            # --disabled: typing sets N instead of filtering; Esc → skip this pane
+            out=$(printf 'view\nhead\ntail\n' | fzf --disabled --print-query --query 20 --layout reverse \
+                --prompt 'N lines: ' --header "$title" --header-first \
+                --footer '↑↓ view/head/tail · type N · Enter keep · Esc skip' \
+                --preview-window 'up,80%' \
+                --preview "m={}; n={q}; n=\${n//[^0-9]/}; n=\${n:-20}; d='$d'; $slice") || continue
+            n=$(head -1 <<< "$out"); n=${n//[^0-9]/}; n=${n:-20}
+            m=$(tail -1 <<< "$out")
+        fi
+
+        if [ -t 1 ]; then   # black on cyan, padded to full width (${#} counts chars, not bytes)
+            printf '\n\e[1;30;46m%s%*s\e[0m\n' "$title" $((width - ${#title})) ""
+        else
+            rule=$(printf '═%.0s' $(seq "$width"))
+            printf '\n%s\n%s\n%s\n' "$rule" "$title" "$rule"
+        fi
+
+        eval "$slice" | awk '
+            NF { if (blank >= 2) print "  ┄┄┄┄┄┄┄┄"; else for (; blank; blank--) print ""
+                 blank = 0; print; next }
+            { blank++ }'
+    done
+    command rm -rf "$d"   # bypass the rm() → rip wrapper
+}
+
 # ------------------- Project Management -------------------
 
 PR_DIRS=(~/Documents/Projects/ ~/.dotfiles)
