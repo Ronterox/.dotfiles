@@ -703,23 +703,101 @@ async function readTranscript(page: any): Promise<Turn[]> {
   await page
     .waitForSelector("div.conversation-container", { state: "attached", timeout: 20_000 })
     .catch(() => {});
-  return page.evaluate(() => {
-    // Gemini's user-query holds the question twice (screen-reader + visible).
+  // Long chats are virtualized: only a window of turns lives in the DOM at a
+  // time. Scroll from bottom to top, harvesting each window and merging them
+  // into one chronological list before extracting the text.
+  return page.evaluate(async () => {
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const containers = () => Array.from(document.querySelectorAll("div.conversation-container"));
+    const collapse = (s: string) => (s || "").replace(/\s+/g, " ").trim();
+
+    // Gemini's user-query can hold the question more than once: a screen-reader
+    // copy, and a collapsed preview (ending in "…") concatenated with the full
+    // text. Recover the full text.
+    const ellipsis = /(?:\u2026|\.\.\.)/;
     const clean = (s: string) => {
       let t = (s || "").trim();
       while (/^You said\s+/i.test(t)) t = t.replace(/^You said\s+/i, "").trim();
+      const cut = t.search(ellipsis);
+      if (cut > 0) {
+        const before = collapse(t.slice(0, cut));
+        const after = t.slice(cut).replace(/^\s*(?:\u2026|\.\.\.)+\s*/, "").trim();
+        if (before && after && collapse(after).startsWith(before)) t = after;
+      }
+      // Exact duplicate halves (screen-reader + visible copy).
       if (t.length >= 2 && t.length % 2 === 0) {
         const h = t.length / 2;
         if (t.slice(0, h).trim() === t.slice(h).trim()) t = t.slice(0, h).trim();
       }
       return t;
     };
+
+    const readWindow = () =>
+      containers()
+        .map((c) => {
+          const q = clean(((c.querySelector("user-query") as any)?.innerText || "") as string);
+          const a = ((c.querySelector("model-response message-content") as any)?.innerText || "").trim();
+          return { q, a };
+        })
+        .filter((x) => x.q || x.a);
+
+    const scroller = (() => {
+      let el: Element | null = containers()[0]?.parentElement ?? null;
+      while (el) {
+        const cs = getComputedStyle(el);
+        if (/(auto|scroll|overlay)/.test(cs.overflowY) && el.scrollHeight > el.clientHeight + 4) return el;
+        el = el.parentElement;
+      }
+      return (document.scrollingElement || document.documentElement) as Element;
+    })();
+
+    const merged: { q: string; a: string }[] = [];
+    const keys = new Set<string>();
+    const keyOf = (t: { q: string; a: string }) => `${t.q}\u0000${t.a}`;
+    // We scroll upward, so each window is older than the last: overlaps anchor
+    // the list and the older turns are prepended, newer tails appended.
+    const merge = (win: { q: string; a: string }[]) => {
+      if (!win.length) return;
+      const ks = win.map(keyOf);
+      const firstKnown = ks.findIndex((k) => keys.has(k));
+      const split = firstKnown < 0 ? win.length : firstKnown;
+      const front: { q: string; a: string }[] = [];
+      for (let i = 0; i < split; i++) {
+        if (!keys.has(ks[i])) {
+          front.push(win[i]);
+          keys.add(ks[i]);
+        }
+      }
+      for (const t of front.reverse()) merged.unshift(t);
+      for (let i = split; i < win.length; i++) {
+        if (!keys.has(ks[i])) {
+          merged.push(win[i]);
+          keys.add(ks[i]);
+        }
+      }
+    };
+
+    merge(readWindow());
+    let guard = 0;
+    while (guard++ < 500 && scroller.scrollTop > 0) {
+      scroller.scrollTop = Math.max(0, scroller.scrollTop - scroller.clientHeight * 0.75);
+      scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
+      await sleep(140);
+      merge(readWindow());
+    }
+    // Settle at the very top so the earliest turns render, then restore.
+    for (let i = 0; i < 6; i++) {
+      scroller.scrollTop = 0;
+      scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
+      await sleep(160);
+      merge(readWindow());
+    }
+    scroller.scrollTop = scroller.scrollHeight;
+
     const out: { role: "user" | "model"; text: string }[] = [];
-    for (const c of document.querySelectorAll("div.conversation-container")) {
-      const q = clean(((c.querySelector("user-query") as any)?.innerText || "") as string);
-      const a = ((c.querySelector("model-response message-content") as any)?.innerText || "").trim();
-      if (q) out.push({ role: "user", text: q });
-      if (a) out.push({ role: "model", text: a });
+    for (const t of merged) {
+      if (t.q) out.push({ role: "user", text: t.q });
+      if (t.a) out.push({ role: "model", text: t.a });
     }
     return out;
   });
@@ -942,10 +1020,12 @@ function makePrinter(opts: Options) {
 
 /**
  * Completion detection, checked on every animation frame:
- *   1. Gemini shows a "Stop response" control while generating and removes it
- *      when done — presence (not CSS visibility) is the signal.
- *   2. Once it is gone, the turn is final when its feedback controls appear
- *      (thumbs up/down or "Redo"), with a short text-stability fallback.
+ *   1. The "Stop response" control is present while generating and gone when
+ *      done. A transient disappearance during a re-render must not count, so
+ *      the turn is only final once Stop has been gone continuously.
+ *   2. The certificate is the turn's feedback row (thumbs up/down, "Redo"):
+ *      when it appears, the answer is final. The text-stability timer is kept
+ *      only as a long safety net for responses that never render that row.
  * Always reads from the turn that matches `key`, never from an older answer.
  */
 async function waitForAnswer(page: any, timeoutMs: number, key: string, baseline: number): Promise<string> {
@@ -962,6 +1042,13 @@ async function waitForAnswer(page: any, timeoutMs: number, key: string, baseline
           return cs.display !== "none" && cs.visibility !== "hidden" && cs.opacity !== "0";
         };
         const stop = visible(document.querySelector('[aria-label="Stop response"]'));
+        // Presence-or-visibility: a hover-gated (opacity:0) or mid-render
+        // (zero-size) control still counts, so the certificate can't be missed.
+        const shown = (el: Element | null) => {
+          if (!el) return false;
+          const cs = getComputedStyle(el);
+          return cs.display !== "none" && cs.visibility !== "hidden";
+        };
         const norm = (s: string) => (s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
         const hits: Element[] = [];
         for (const c of document.querySelectorAll("div.conversation-container")) {
@@ -971,21 +1058,35 @@ async function waitForAnswer(page: any, timeoutMs: number, key: string, baseline
         const turn = hits.length > baseline ? hits[hits.length - 1] : null;
         const mc = turn ? turn.querySelector("model-response message-content") : null;
         const text = mc ? (mc.innerText || "").trim() : "";
+        // The feedback row (thumbs up/down, "Redo") is the completion certificate.
         const feedback =
           !!turn &&
           [...turn.querySelectorAll("button")].some(
-            (b) => visible(b) && /^(good response|bad response|redo)$/i.test(b.getAttribute("aria-label") || "")
+            (b) => shown(b) && /^(good response|bad response|redo)$/i.test(b.getAttribute("aria-label") || "")
           );
-        const st = w.__geminiWait || (w.__geminiWait = { text: "", since: performance.now(), seenStop: false });
+        const st =
+          w.__geminiWait || (w.__geminiWait = { text: "", since: performance.now(), seenStop: false, stopGoneSince: 0 });
         if (text !== st.text) {
           st.text = text;
           st.since = performance.now();
         }
-        if (stop) st.seenStop = true;
-        if (!text || stop) return false;
+        if (stop) {
+          st.seenStop = true;
+          st.stopGoneSince = 0;
+        } else if (st.seenStop && !st.stopGoneSince) {
+          st.stopGoneSince = performance.now();
+        }
+        if (stop || !text) return false;
         if (feedback) return true;
-        // Fallback for answers that never showed a Stop control (cached/fast).
-        return st.seenStop ? performance.now() - st.since >= 250 : performance.now() - st.since >= stableMs;
+        // Safety net only, for responses that never render a feedback row: after
+        // a Stop was seen, require it gone AND the text frozen for a while, so a
+        // transient Stop-button flicker during re-render can't end the turn early.
+        if (st.seenStop) {
+          const held = performance.now() - st.stopGoneSince;
+          return st.stopGoneSince > 0 && held >= 4_000 && performance.now() - st.since >= 4_000;
+        }
+        // Never saw a Stop control (cached/fast answer): short text-stability wait.
+        return performance.now() - st.since >= stableMs;
       },
       { stableMs: STABLE_MS, key, baseline },
       { polling: "raf", timeout: timeoutMs }
