@@ -199,13 +199,18 @@ __z_rank() {
         }' | sort -t $'\t' -k1,1n -k2,2n -k3,3g -k4,4n | cut -f5-
 }
 
+__z_local_candidates() {
+    local root="$1" key="$2"
+    fdfind -t d -H -i -F --max-depth 3 --absolute-path -- "$key" "$root" 2>/dev/null |
+        awk -v root="${root%/}" '{ path = $0; sub(/\/+$/, "", path); d = gsub(/\//, "/", path) - gsub(/\//, "/", root); print "0\t" d "\t" path }'
+}
+
 # Every candidate for "z KEYWORDS...": directories up to 3 levels under $PWD,
 # the ancestors of $PWD, and the zoxide database.
 __z_candidates() {
-    local key="${*: -1}" dir="$PWD" up=0
+    local dir="$PWD" up=0
     # From / the scan would crawl the whole system for little gain.
-    [ "$PWD" != / ] && fdfind -t d -H -i -F --max-depth 3 --absolute-path -- "$key" 2>/dev/null |
-        awk -v pwd="$PWD" '{ path = $0; sub(/\/+$/, "", path); d = gsub(/\//, "/", path) - gsub(/\//, "/", pwd); print "0\t" d "\t" path }'
+    [ "$PWD" != / ] && __z_local_candidates "$PWD" "${*: -1}"
     while [ "$dir" != / ] && [ -n "$dir" ]; do
         dir="${dir%/*}"; up=$((up + 1))
         printf '0\t%d\t%s\n' "$up" "${dir:-/}"
@@ -227,7 +232,7 @@ __z_search_home() {
     local depth hit
     for depth in 4 8 ''; do
         __z_say "searching ~ for files and folders, $([ -n "$depth" ] && echo "$depth levels deep" || echo everywhere)…"
-        hit=$(fdfind -H -i -F ${depth:+--max-depth "$depth"} -- "${*: -1}" ~ 2>/dev/null |
+        hit=$(fdfind -I -H -i -F ${depth:+--max-depth "$depth"} -- "${*: -1}" ~ 2>/dev/null |
             awk -v home="$HOME" '{ p = $0; sub(/\/+$/, "", p); d = gsub(/\//, "/", p) - gsub(/\//, "/", home); print "0\t" d "\t" p }' |
             __z_rank "$@" | head -1)
         [ -n "$hit" ] && { echo "$hit"; return; }
@@ -235,13 +240,14 @@ __z_search_home() {
 }
 
 # z resolution, first hit wins:
-#   1. an existing path (z ../bar, z /tmp); a file path goes to its folder
+#   1. an existing path (z ../bar, z /tmp); a file path goes to its folder.
+#      A partial path starting with ../ searches under the indicated ancestor first.
 #   2. the ranked candidates above: local and recent-but-unvisited directories
 #      win when they match better, not just when they're visited more
 #   3. fuzzy match on database names, for typos/abbreviations (z dw → Downloads)
 #   4. `fdfind PATTERN -H ~`, nearest best match (a file lands you in its directory)
 __z() {
-    local _zoxide_result dir
+    local _zoxide_result dir path search_root
     if [ "$#" -eq 0 ]; then
         __z_cd ~
     elif [ "$#" -eq 1 ] && [ "$1" = '-' ]; then
@@ -256,6 +262,14 @@ __z() {
     elif [ "$#" -eq 1 ] && [ -e "$1" ]; then
         __z_cd "$(dirname -- "$1")"
     else
+        if [ "$#" -eq 1 ] && [[ "$1" == ../* ]]; then
+            path="$1"
+            while [[ "$path" == ../* ]]; do
+                path="${path#../}"
+            done
+            search_root=$(builtin cd -- "${1%"$path"}" && printf '%s\n' "$PWD")
+            set -- "$path"
+        fi
         # A path that doesn't exist from here (z bin/dictate) searches like
         # the keywords "bin dictate": last part is the name, earlier parts
         # must appear in order in its path.
@@ -264,9 +278,16 @@ __z() {
             [ -n "$dir" ] && _z_kws+=("$dir")
         done < <(printf '%s\n' "$@" | tr '/' '\n')
         [ "${#_z_kws[@]}" -gt 0 ] && set -- "${_z_kws[@]}"
-        while IFS= read -r dir; do
-            [ -d "$dir" ] && { _zoxide_result="$dir"; break; }
-        done < <(__z_candidates "$@" | __z_rank "$@")
+        if [ -n "$search_root" ]; then
+            while IFS= read -r dir; do
+                [ -d "$dir" ] && { _zoxide_result="$dir"; break; }
+            done < <(__z_local_candidates "$search_root" "${*: -1}" | __z_rank "$@")
+        fi
+        if [ -z "$_zoxide_result" ]; then
+            while IFS= read -r dir; do
+                [ -d "$dir" ] && { _zoxide_result="$dir"; break; }
+            done < <(__z_candidates "$@" | __z_rank "$@")
+        fi
         if [ -z "$_zoxide_result" ]; then
             __z_say "nothing nearby or in history, trying a fuzzy match on history…"
             _zoxide_result=$(zoxide query --list --score | fzf --delimiter / --with-nth -1 --filter "$*" | sort -hr | head -1 | awk '{print $NF}')
@@ -1047,9 +1068,7 @@ fi
 
 # ------------------ Forced to use this ------------------
 
-cd() {
-    echo "Use zoxide instead!"
-}
+alias cd='z'
 
 # find() {
 #     echo "Use fdfind instead!"
