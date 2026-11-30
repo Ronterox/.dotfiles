@@ -1866,7 +1866,23 @@ async function goToRequestedChat(
   if (target && target !== page.url()) {
     log(opts, `opening chat ${target}`);
     await page.goto(target, { waitUntil: "domcontentloaded", timeout: 60_000 });
+    const id = target.match(/\/app\/([0-9a-z]+)/i)?.[1];
+    if (id) await requireChatOpened(page, id);
   }
+}
+
+/** Gemini answers an unknown chat id by quietly opening a new chat, where a
+ *  question would land in the wrong place: fail instead. */
+async function requireChatOpened(page: any, id: string): Promise<void> {
+  const state = await page
+    .waitForFunction(
+      (id: string) => (location.pathname !== `/app/${id}` ? "moved" : document.querySelector("user-query") ? "ok" : false),
+      id,
+      { timeout: 15_000, polling: 200 }
+    )
+    .then((h: any) => h.jsonValue())
+    .catch(() => "slow");
+  if (state === "moved") throw new Error(`chat ${id} was not found (Gemini opened a new chat instead); see --list`);
 }
 
 async function runDirect(opts: Options, t0: number): Promise<number> {
