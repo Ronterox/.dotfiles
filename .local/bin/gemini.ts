@@ -2,8 +2,10 @@
 /**
  * gemini.ts — ask Gemini from the terminal using your Firefox Google session.
  *
- * Gemini runs in Playwright's headless Chromium (about 30% lighter than
- * headless Firefox); its Google cookies are imported from your Firefox.
+ * Questions go straight to Gemini's web endpoints with the cookies of a
+ * Chromium profile (~25 MB, no browser). Anything else, and any question the
+ * web API fails on, runs in Playwright's headless Chromium, whose Google
+ * cookies are imported from your Firefox.
  *
  *   gemini.ts "Explain quicksort in two sentences"
  *   echo "summarize: ..." | gemini.ts -
@@ -32,8 +34,9 @@
  */
 
 import { Database } from "bun:sqlite";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, chmodSync, rmSync, openSync, writeSync, closeSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, chmodSync, rmSync, openSync, writeSync, closeSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
+import { createDecipheriv, createHash, pbkdf2Sync, randomUUID } from "node:crypto";
 import { join } from "node:path";
 
 const HOME = homedir();
@@ -85,6 +88,9 @@ type Options = {
   markdown: boolean;
   pretty: boolean;
   chatFile?: string;
+  browser: boolean;
+  /** Internal (API recovery): print only the answer to this question. */
+  answerTo?: string;
   cookieSource?: string;
   logSink?: (msg: string) => void;
 };
@@ -159,6 +165,10 @@ Output:
                       override with GEMINI_RENDERER="cmd args")
       --chat-file F   After the call, write "id<TAB>title" of the chat to F
 
+Web API (questions go straight to Gemini's web endpoints, no browser; if that
+fails, the browser takes over, with a warning when Google changed the format):
+      --browser       Skip the web API for this call and use the browser
+
 Background browser:
       --server-timeout SEC
                       Keep one headless browser alive; exit after SEC idle
@@ -213,6 +223,7 @@ function parseArgs(argv: string[]): Options {
     short: false,
     markdown: false,
     pretty: false,
+    browser: false,
   };
   const parts: string[] = [];
   for (let i = 0; i < argv.length; i++) {
@@ -253,6 +264,7 @@ function parseArgs(argv: string[]): Options {
       case "-m": case "--markdown": opts.markdown = true; break;
       case "-P": case "--pretty": opts.pretty = opts.markdown = true; break;
       case "--chat-file": opts.chatFile = argv[++i] ?? usage(1); break;
+      case "--browser": opts.browser = true; break;
       case "--": parts.push(...argv.slice(i + 1)); i = argv.length; break;
       case "--serve": opts.serve = true; break;
       case "-p": case "--profile": opts.profile = argv[++i] ?? usage(1); break;
@@ -627,10 +639,12 @@ async function showStatus(opts: Options): Promise<void> {
   if (opts.short) {
     const info = running ? (await queryDaemon(sock, { op: "status", quick: true }, 1_500))?.info : null;
     const mem = processTreeMemory(running ? info?.pid ?? daemonPidFromLock(sock) : null);
+    const broken = apiBroken();
     if (opts.json) {
-      console.log(JSON.stringify({ running, idleLeftMs: info?.idleLeftMs ?? null, busy: !!info?.busy, memoryBytes: mem.bytes }));
+      console.log(JSON.stringify({ running, idleLeftMs: info?.idleLeftMs ?? null, busy: !!info?.busy, memoryBytes: mem.bytes, apiBroken: !!broken }));
     } else {
-      console.log(running ? `${formatIdleLeft(info)} · ${formatBytes(mem.bytes)}` : "off");
+      const line = running ? `${formatIdleLeft(info)} · ${formatBytes(mem.bytes)}` : "off";
+      console.log(broken ? `${line} · api broken` : line);
     }
     return;
   }
@@ -675,6 +689,7 @@ async function showStatus(opts: Options): Promise<void> {
       size: formatBytes(cache.size),
       updated: cache.exists ? formatAge(cache.ageMs) : null,
     },
+    webApi: { ...readApiState(), broken: !!apiBroken() },
     browserExecutable: opts.executable ?? findChromiumInstall() ?? null,
     playwright: playwrightCacheDir(),
   };
@@ -708,6 +723,13 @@ async function showStatus(opts: Options): Promise<void> {
       ? `${data.sessionCache.chats} chats, ${data.sessionCache.size}, updated ${data.sessionCache.updated}`
       : "empty"
   );
+  const api = data.webApi;
+  const apiLine = api.broken
+    ? `${outBold("broken")} (failed ${formatAge(Date.now() - api.lastFailure!.at)}): ${api.lastFailure!.reason}`
+    : api.lastOk
+      ? `ok, last answer ${formatAge(Date.now() - api.lastOk)}`
+      : "not used yet";
+  console.log(label("web API"), apiLine);
   console.log(label("playwright"), data.playwright ?? "(not cached)");
   console.log(label("chromium"), data.browserExecutable ?? "(not installed yet; downloaded on first use)");
 }
@@ -1001,10 +1023,23 @@ async function readTranscript(page: any, markdown = false): Promise<Turn[]> {
   }, markdown);
 }
 
-function printTranscript(turns: Turn[], opts: Options, url: string): void {
+function printTranscript(turns: Turn[], opts: Options, url: string): number {
+  if (opts.answerTo !== undefined) {
+    // Match the question rather than trusting turn order.
+    const norm = (t: string) => t.replace(/\s+/g, " ").trim();
+    const q = norm(opts.answerTo);
+    const i = turns.findLastIndex((t) => t.role === "user" && norm(t.text) === q);
+    const answer = i >= 0 && turns[i + 1]?.role === "model" ? turns[i + 1].text : "";
+    if (!answer) throw new Error(`could not find the answer in ${url}; open it with: gemini.ts --session ${url} --transcript`);
+    const error = isErrorAnswer(answer);
+    if (opts.json) console.log(JSON.stringify({ ok: !error, question: opts.answerTo, answer, error, url, recovered: true }, null, 2));
+    else makePrinter(opts).finish(answer);
+    if (error) warn("provider returned an error message");
+    return error ? 2 : 0;
+  }
   if (opts.json) {
     console.log(JSON.stringify({ url, messages: turns }, null, 2));
-    return;
+    return 0;
   }
   if (opts.pretty) {
     const quote = (s: string) => s.replace(/^/gm, "> ").replace(/^> $/gm, ">");
@@ -1012,12 +1047,13 @@ function printTranscript(turns: Turn[], opts: Options, url: string): void {
       .map((t) => (t.role === "user" ? `## You\n\n${quote(t.text)}` : `## Gemini\n\n${t.text}\n\n---`))
       .join("\n\n");
     renderMarkdown(doc || "*(empty chat)*");
-    return;
+    return 0;
   }
   for (const t of turns) {
     const who = t.role === "user" ? outBold("You") : outBold("Gemini");
     process.stdout.write(`${who}${outDim(":")}\n${t.text}\n\n`);
   }
+  return 0;
 }
 
 function directSessionUrl(ref: string): string | null {
@@ -1412,6 +1448,8 @@ function makePrinter(opts: Options) {
         state.latest = state.printed = final;
         if (!opts.json && final) process.stdout.write(final + "\n");
       },
+      cancel: () => {},
+      endLine: () => {},
     };
   }
   const state: StreamState = { printed: "", latest: "" };
@@ -1475,6 +1513,13 @@ function makePrinter(opts: Options) {
       }
       state.printed = final;
     },
+    /** Stop without finishing (nothing to do for plain streaming). */
+    cancel: () => {},
+    /** Another printer takes over: end the half-printed line, if any. */
+    endLine: () => {
+      if (state.printed) sink.write("\n");
+      state.printed = "";
+    },
   };
 }
 
@@ -1509,6 +1554,13 @@ function makePrettyPrinter(opts: Options) {
       state.latest = state.printed = final;
       if (final) renderMarkdown(final);
     },
+    /** Stop without finishing: no redraw may land after the screen is restored. */
+    cancel: () => {
+      if (timer) clearTimeout(timer);
+      timer = null;
+      leaveAltScreen();
+    },
+    endLine: () => {},
   };
 }
 
@@ -1640,6 +1692,11 @@ const STOP_PRESENT = `() => {
 }`;
 
 /** A timed-out or abandoned request may still be generating; reset the page. */
+/** Wait, without stopping it, until Gemini finishes writing an answer. */
+async function waitForGeneration(page: any, timeoutMs: number): Promise<void> {
+  await page.waitForFunction(`() => !(${STOP_PRESENT})()`, null, { polling: 500, timeout: timeoutMs }).catch(() => {});
+}
+
 async function ensurePageIdle(page: any, opts?: Options): Promise<void> {
   const stopPresent = () => page.evaluate(STOP_PRESENT).catch(() => false);
   if (!(await stopPresent())) return;
@@ -1921,12 +1978,13 @@ async function runDirect(opts: Options, t0: number): Promise<number> {
     if (!(await hasComposer(page))) throw await loginError(page);
 
     if (opts.transcript) {
+      if (opts.answerTo !== undefined) await waitForGeneration(page, opts.timeoutMs);
       log(opts, "reading transcript");
       const turns = await readTranscript(page, opts.markdown);
-      printTranscript(turns, opts, page.url());
+      const code = printTranscript(turns, opts, page.url());
       if (opts.chatFile) writeChatFile(opts, await currentChat(page, 300));
       log(opts, `transcript: ${turns.length} messages`);
-      return 0;
+      return code;
     }
 
     if (!opts.question) {
@@ -1962,7 +2020,611 @@ async function runDirect(opts: Options, t0: number): Promise<number> {
 }
 
 /* ------------------------------------------------------------------ *
- * Background browser: one headless Firefox shared between invocations
+ * Web API: Gemini's own web endpoints, called with the cookies of the
+ * Chromium profile and no browser (~25 MB and ~1 s of setup instead of
+ * ~500 MB). Ported from the gemini-webapi Python library. Requests and
+ * replies are undocumented positional arrays, so any failure falls back to
+ * the browser, and a reply in an unknown shape is announced loudly.
+ *
+ * Once Gemini has accepted a question it is never asked again: the answer
+ * is read back instead (through this API, else through the browser).
+ * ------------------------------------------------------------------ */
+
+const API_REFERENCE = "https://github.com/HanaokaYuzu/Gemini-API";
+const API_STATE = join(CACHE_DIR, "api-state.json");
+const API_HEADERS = {
+  "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
+  "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
+  Origin: ORIGIN,
+  Referer: `${ORIGIN}/`,
+};
+/** `sentTo` for a question Gemini accepted before naming its new chat. */
+const API_NEW_CHAT = "new";
+/** How long recovery waits for an accepted question's answer to complete. */
+const API_RECOVER_WAIT_MS = 60_000;
+
+/**
+ * auth:   the borrowed session needs the browser to refresh it (expected now
+ *         and then; the browser fallback refreshes it as a side effect)
+ * net:    network trouble or a server error; worth a retry later
+ * skip:   a request this client does not handle (unknown chat, an answer
+ *         with no text, keyring-encrypted cookies); not a breakage
+ * format: Gemini answered, but not in a shape this client knows: Google
+ *         changed something and this section needs updating
+ * lost:   (recovery only) Gemini did not keep the question, so asking it
+ *         again is safe
+ * `sentTo` (a chat id, or API_NEW_CHAT) is set once Gemini may have the
+ * question, so it must not be asked again.
+ */
+type ApiFailKind = "auth" | "net" | "skip" | "format" | "lost";
+class ApiFail extends Error {
+  constructor(readonly kind: ApiFailKind, message: string, readonly sentTo = "") {
+    super(message);
+  }
+}
+
+/** Test hook: GEMINI_API_FAULT=auth|net|format|sent|sent-browser makes that
+ *  failure happen (sent: after Gemini has the question; sent-browser: and the
+ *  API cannot read the answer back either). */
+function apiFault(stage: "start" | "sent" | "read", chatId = ""): void {
+  const f = process.env.GEMINI_API_FAULT;
+  if (!f) return;
+  if (stage === "start" && (f === "auth" || f === "net" || f === "format")) {
+    throw new ApiFail(f, `simulated ${f} failure (GEMINI_API_FAULT)`);
+  }
+  if (stage === "sent" && f.startsWith("sent")) throw new ApiFail("format", "simulated failure after sending (GEMINI_API_FAULT)", chatId);
+  if (stage === "read" && f === "sent-browser") throw new ApiFail("format", "simulated read failure (GEMINI_API_FAULT)");
+}
+
+type ApiCookie = { name: string; value: string; host: string };
+type ApiJar = Map<string, ApiCookie>;
+type ApiSession = { jar: ApiJar; at: string; bl: string; fsid: string; hl: string; reqid: number };
+
+/** Google cookies of the Chromium profile, decrypted. Never logged. */
+function apiCookies(profile: string): ApiJar {
+  const src = join(profile, "Default", "Cookies");
+  if (!existsSync(src)) throw new ApiFail("auth", "the Chromium profile has no cookies yet");
+  // A private (0700) directory: the copy holds the session in the clear.
+  const dir = mkdtempSync(join(tmpdir(), "gemini-api-"));
+  const jar: ApiJar = new Map();
+  try {
+    const tmp = join(dir, "cookies.sqlite");
+    copyCookies(src, tmp);
+    const db = new Database(tmp, { readonly: true });
+    const rows = db
+      .query(
+        "select host_key, name, value, encrypted_value, expires_utc from cookies where host_key in ('.google.com', 'gemini.google.com', '.gemini.google.com')"
+      )
+      .all() as { host_key: string; name: string; value: string; encrypted_value: Uint8Array | null; expires_utc: number | bigint }[];
+    db.close();
+    // Playwright's Chromium uses the "basic" password store: a fixed key.
+    const key = pbkdf2Sync("peanuts", "saltysalt", 1, 16, "sha1");
+    const nowChrome = (Date.now() + 11_644_473_600_000) * 1000; // µs since 1601
+    for (const r of rows) {
+      const exp = Number(r.expires_utc);
+      if (exp && exp < nowChrome) continue;
+      let value = r.value;
+      const enc = Buffer.from(r.encrypted_value ?? new Uint8Array());
+      if (enc.length) {
+        const version = enc.subarray(0, 3).toString();
+        // v11 = encrypted with the desktop keyring (a profile from a real Chrome).
+        if (version !== "v10") throw new ApiFail("skip", `cookies are encrypted as "${version}" (only "v10" is supported)`);
+        const d = createDecipheriv("aes-128-cbc", key, Buffer.alloc(16, " "));
+        const plain = Buffer.concat([d.update(enc.subarray(3)), d.final()]);
+        // Newer Chromium prefixes the value with SHA-256 of the host.
+        const hostHash = createHash("sha256").update(r.host_key).digest();
+        value = (plain.subarray(0, 32).equals(hostHash) ? plain.subarray(32) : plain).toString("utf8");
+      }
+      if (value) jar.set(`${r.host_key}|${r.name}`, { name: r.name, value, host: r.host_key });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  if (![...jar.values()].some((c) => c.name === "__Secure-1PSID")) {
+    throw new ApiFail("auth", "the Chromium profile is not signed in");
+  }
+  return jar;
+}
+
+/** Keep cookie updates from responses, in memory only: the browser owns the
+ *  session on disk, and rotating it here would sign the browser out. */
+function apiAbsorbCookies(jar: ApiJar, res: Response): void {
+  for (const sc of res.headers.getSetCookie()) {
+    const [nv, ...attrs] = sc.split(";");
+    const eq = nv.indexOf("=");
+    if (eq < 1) continue;
+    let host = "gemini.google.com";
+    for (const a of attrs) {
+      const [k, v] = a.trim().split("=");
+      if (k.toLowerCase() === "domain" && v) host = v.startsWith(".") ? v : `.${v}`;
+    }
+    if (host === ".gemini.google.com") host = "gemini.google.com";
+    if (host !== ".google.com" && host !== "gemini.google.com") continue;
+    const name = nv.slice(0, eq).trim();
+    jar.set(`${host}|${name}`, { name, value: nv.slice(eq + 1).trim(), host });
+  }
+}
+
+async function apiFetch(jar: ApiJar, url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...init,
+      headers: { ...API_HEADERS, ...(init.headers as any), Cookie: [...jar.values()].map((c) => `${c.name}=${c.value}`).join("; ") },
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err: any) {
+    throw new ApiFail("net", err?.name === "TimeoutError" ? `no reply within ${timeoutMs / 1000}s` : err?.message ?? String(err));
+  }
+  apiAbsorbCookies(jar, res);
+  if (res.status === 401 || res.status === 403) throw new ApiFail("auth", `HTTP ${res.status} from ${new URL(url).pathname}`);
+  if (res.status === 429 || res.status >= 500) throw new ApiFail("net", `HTTP ${res.status} from ${new URL(url).pathname}`);
+  return res;
+}
+
+/** Load the app page for the per-session tokens the endpoints need. */
+async function apiInit(jar: ApiJar): Promise<ApiSession> {
+  let url = NEW_CHAT_URL;
+  let res: Response;
+  for (let hop = 0; ; hop++) {
+    res = await apiFetch(jar, url, {}, 30_000);
+    const loc = res.headers.get("location");
+    if (res.status < 300 || res.status >= 400 || !loc) break;
+    const next = new URL(loc, url);
+    if (next.hostname !== "gemini.google.com") throw new ApiFail("auth", `the app redirects to ${next.hostname} (signed out)`);
+    if (hop >= 3) throw new ApiFail("format", "the app page redirects in a loop");
+    url = next.href;
+  }
+  if (res.status !== 200) throw new ApiFail("format", `the app page answered HTTP ${res.status}`);
+  const html = await res.text();
+  const grab = (k: string) => html.match(new RegExp(`"${k}":\\s*"(.*?)"`))?.[1] ?? "";
+  const at = grab("SNlM0e");
+  const bl = grab("cfb2h");
+  const fsid = grab("FdrFJe");
+  if (!at) {
+    // A signed-out page lacks the token; one that still carries the build
+    // label, or links to the sign-in page, is a session problem.
+    if (bl || /ServiceLogin|accounts\.google\.com\/(?:v3\/)?signin/i.test(html)) {
+      throw new ApiFail("auth", "the app page has no access token (session expired)");
+    }
+    throw new ApiFail("format", "the app page no longer carries the access token (SNlM0e) or build label (cfb2h)");
+  }
+  if (!bl) throw new ApiFail("format", "the app page no longer carries the build label (cfb2h)");
+  if (!fsid) throw new ApiFail("format", "the app page no longer carries the session id (FdrFJe)");
+  return { jar, at, bl, fsid, hl: grab("TuX5cc") || "en", reqid: 10_000 + Math.floor(Math.random() * 90_000) };
+}
+
+/** Replies are ")]}'" then length-prefixed JSON chunks: "<n>\n<json>", with
+ *  n counted in UTF-16 units from the newline on (as JS string lengths are). */
+class ApiFrames {
+  private buf = "";
+  private prefixDone = false;
+  feed(s: string): any[] {
+    this.buf += s;
+    if (!this.prefixDone) {
+      if (this.buf.length < 4 && ")]}'".startsWith(this.buf)) return [];
+      if (this.buf.startsWith(")]}'")) this.buf = this.buf.slice(4);
+      this.prefixDone = true;
+    }
+    const out: any[] = [];
+    for (;;) {
+      this.buf = this.buf.replace(/^\s+/, "");
+      const m = /^(\d+)\n/.exec(this.buf);
+      if (!m) break;
+      const start = m[1].length;
+      const n = Number(m[1]);
+      if (this.buf.length - start < n) break;
+      const chunk = this.buf.slice(start, start + n);
+      this.buf = this.buf.slice(start + n);
+      try {
+        const p = JSON.parse(chunk);
+        if (Array.isArray(p)) out.push(...p);
+      } catch {}
+    }
+    return out;
+  }
+}
+
+/** Safe nested read: undefined instead of a TypeError on a changed shape. */
+const dig = (o: any, ...path: number[]): any => {
+  for (const k of path) {
+    if (o == null) return undefined;
+    o = o[k];
+  }
+  return o;
+};
+
+const nextReqid = (s: ApiSession) => (s.reqid += 100_000);
+const sameText = (a: string, b: string) => a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
+
+/** One batchexecute RPC; returns its decoded payload. */
+async function apiBatch(s: ApiSession, rpcid: string, payload: unknown): Promise<any> {
+  const params = new URLSearchParams({ rpcids: rpcid, "source-path": "/app", hl: s.hl, _reqid: String(nextReqid(s)), rt: "c", bl: s.bl, "f.sid": s.fsid });
+  const res = await apiFetch(
+    s.jar,
+    `${ORIGIN}/_/BardChatUi/data/batchexecute?${params}`,
+    {
+      method: "POST",
+      headers: { "X-Same-Domain": "1", "x-goog-ext-73010989-jspb": "[0]" },
+      body: new URLSearchParams({ at: s.at, "f.req": JSON.stringify([[[rpcid, JSON.stringify(payload), null, "generic"]]]) }),
+    },
+    30_000
+  );
+  if (res.status !== 200) throw new ApiFail("format", `${rpcid} answered HTTP ${res.status}`);
+  for (const part of new ApiFrames().feed(await res.text())) {
+    if (dig(part, 1) !== rpcid) continue;
+    if (typeof dig(part, 2) !== "string") return null; // the RPC ran, with nothing to return
+    return JSON.parse(part[2]);
+  }
+  throw new ApiFail("format", `the ${rpcid} reply has no ${rpcid} frame`);
+}
+
+/** Newest turn of a chat (hNvQHb lists turns newest first), or null. */
+async function apiNewestTurn(s: ApiSession, cid: string): Promise<any> {
+  const data = await apiBatch(s, "hNvQHb", [cid, 1, null, 1, [1], [4], null, 1]);
+  return dig(data, 0, 0) ?? null;
+}
+
+/** [cid, rid, rcid] of a chat's newest answer: needed to continue it. */
+async function apiLatestTurn(s: ApiSession, cid: string): Promise<[string, string, string]> {
+  const turn = await apiNewestTurn(s, cid);
+  if (!turn) throw new ApiFail("skip", `chat ${cid} was not found`);
+  const rid = dig(turn, 0, 1);
+  const rcid = dig(turn, 3, 0, 0, 0);
+  if (typeof rid !== "string" || typeof rcid !== "string") {
+    throw new ApiFail("format", `could not read the latest turn of ${cid} (hNvQHb)`);
+  }
+  return [cid, rid, rcid];
+}
+
+/** Sidebar title of a chat, polling while a new chat's title is generated. */
+async function apiChatTitle(s: ApiSession, cid: string, waitMs: number): Promise<string> {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    for (const pinned of [1, 0]) {
+      const data = await apiBatch(s, "MaZiqc", [13, null, [pinned, null, 1]]);
+      const hit = (dig(data, 2) ?? []).find((c: any) => dig(c, 0) === cid);
+      if (typeof dig(hit, 1) === "string" && hit[1]) return hit[1];
+    }
+    if (Date.now() >= deadline) return "";
+    await sleep(800);
+  }
+}
+
+/** Gemini's markdown, minus placeholders for attachments it renders itself. */
+function apiCleanText(candidate: any): string {
+  let text = String(dig(candidate, 1, 0) ?? "");
+  if (/^https?:\/\/googleusercontent\.com\/card_content\/\d+/.test(text)) text = String(dig(candidate, 22, 0) ?? text);
+  return text
+    .replace(/https?:\/\/googleusercontent\.com\/(?:\w+\/)+\d+\n*/g, "")
+    .replace(/\[cite(?:_start|_end|:\s*[\d,\s]+)\]/g, "");
+}
+
+/** Markdown to plain text, close to what the browser path prints. */
+function markdownToPlain(md: string): string {
+  return md
+    .replace(/^\s*```[^\n]*\n?/gm, "")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/\*\*(.+?)\*\*/g, "$1")
+    .replace(/__(.+?)__/g, "$1")
+    .replace(/`([^`\n]+)`/g, "$1")
+    .replace(/\[([^\]\n]+)\]\((https?:[^)\s]+)\)/g, "$1 ($2)")
+    .replace(/\\([\\`*_{}[\]()#+\-.!>])/g, "$1");
+}
+
+/** `final`: an answer not worth retrying (the usage limit). */
+type ApiAnswer = { answer: string; cid: string; error: boolean; final?: boolean };
+
+/** Ask one question; `meta` is [cid, rid, rcid] or empty for a new chat. */
+async function apiGenerate(
+  s: ApiSession,
+  question: string,
+  meta: string[],
+  timeoutMs: number,
+  onText: (text: string) => void,
+  trace: (msg: string) => void = () => {}
+): Promise<ApiAnswer> {
+  const t0 = Date.now();
+  const uuid = randomUUID().toUpperCase();
+  const metadata: any[] = ["", "", "", null, null, null, null, null, null, ""];
+  meta.forEach((v, i) => (metadata[i] = v));
+  const inner: any[] = new Array(81).fill(null);
+  inner[0] = [question, 0, null, null, null, null, 0];
+  inner[1] = [s.hl];
+  inner[2] = metadata;
+  inner[6] = [1];
+  inner[7] = 1; // stream
+  inner[10] = 1;
+  inner[11] = 0;
+  inner[17] = [[0]];
+  inner[18] = 0;
+  inner[27] = 1;
+  inner[30] = [4];
+  inner[41] = [1];
+  inner[53] = 0;
+  inner[59] = uuid;
+  inner[61] = [];
+  inner[68] = 1;
+  inner[79] = 1;
+  inner[80] = 1;
+  const params = new URLSearchParams({ hl: s.hl, _reqid: String(nextReqid(s)), rt: "c", bl: s.bl, "f.sid": s.fsid });
+  const res = await apiFetch(
+    s.jar,
+    `${ORIGIN}/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?${params}`,
+    {
+      method: "POST",
+      headers: { "X-Same-Domain": "1", "x-goog-ext-525005358-jspb": `["${uuid}",1]` },
+      body: new URLSearchParams({ at: s.at, "f.req": JSON.stringify([null, JSON.stringify(inner)]) }),
+    },
+    timeoutMs
+  );
+  if (res.status !== 200) throw new ApiFail("format", `the question was refused with HTTP ${res.status}`);
+  trace(`question accepted (HTTP 200) in ${Date.now() - t0}ms`);
+
+  // From here on Gemini may have the question: every failure says where.
+  let cid = meta[0] ?? "";
+  const sentTo = () => cid || API_NEW_CHAT;
+  try {
+    let sent = false; // a reply id arrived
+    let text = "";
+    let done = false;
+    let errorCode: number | undefined;
+    let frames = 0;
+    const parser = new ApiFrames();
+    const handle = (parts: any[]) => {
+      for (const part of parts) {
+        if (!frames) trace(`first frame after ${Date.now() - t0}ms`);
+        frames++;
+        const code = dig(part, 5, 2, 0, 1, 0);
+        if (typeof code === "number") errorCode = code;
+        const body = dig(part, 2);
+        if (typeof body !== "string") continue;
+        let j: any;
+        try {
+          j = JSON.parse(body);
+        } catch {
+          continue;
+        }
+        const m = dig(j, 1);
+        if (Array.isArray(m)) {
+          if (typeof m[0] === "string" && m[0]) cid = m[0];
+          if (typeof m[1] === "string" && m[1] && !sent) {
+            sent = true;
+            trace(`reply id after ${Date.now() - t0}ms`);
+          }
+        }
+        const cand = dig(j, 4, 0);
+        if (!Array.isArray(cand)) continue;
+        const t = apiCleanText(cand);
+        if (dig(cand, 8, 0) === 2 && !done) {
+          done = true;
+          const thoughts = String(dig(cand, 37, 0, 0) ?? "");
+          trace(`answer complete after ${Date.now() - t0}ms${thoughts ? ` (model thought ${thoughts.length} chars first)` : ""}`);
+        }
+        if (t && t !== text) {
+          text = t;
+          // Hide a half-sent fence or escape until the next chunk completes it.
+          onText(done ? t : t.replace(/\n`{1,3}$/, "").replace(/\\+[`*_~]?$/, ""));
+        }
+      }
+    };
+    const decoder = new TextDecoder();
+    const body = (res.body as any as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]();
+    for (;;) {
+      let next: IteratorResult<Uint8Array>;
+      try {
+        next = await body.next();
+      } catch (err: any) {
+        const why = err?.name === "TimeoutError" ? `no complete answer within ${timeoutMs / 1000}s` : `the answer stream broke: ${err?.message ?? err}`;
+        throw new ApiFail("net", why);
+      }
+      if (next.done) break;
+      handle(parser.feed(decoder.decode(next.value, { stream: true })));
+    }
+    handle(parser.feed(decoder.decode()));
+
+    if (errorCode === 1037) return { answer: "Gemini usage limit reached (error 1037). Try again later.", cid, error: true, final: true };
+    if (errorCode !== undefined) {
+      const known: Record<number, [ApiFailKind, string]> = {
+        1013: ["net", "a temporary Gemini error"],
+        1060: ["net", "this IP is temporarily blocked"],
+        1050: ["format", "the model selection is inconsistent"],
+        1052: ["format", "the model header is invalid"],
+      };
+      const [kind, what] = known[errorCode] ?? ["format", "an unknown error"];
+      throw new ApiFail(kind, `Gemini returned error ${errorCode} (${what})`);
+    }
+    if (!frames) throw new ApiFail("format", "the answer stream had no readable frames");
+    if (!sent || !cid) throw new ApiFail("format", "the answer carried no chat or reply id");
+    if (done && !text) throw new ApiFail("skip", "the answer has no text (an image or a card?)");
+    if (!text) throw new ApiFail("format", "the answer carried no text at the expected position");
+    if (!done) throw new ApiFail("format", "the answer never reported completion");
+    return { answer: text, cid, error: isErrorAnswer(text) };
+  } catch (err: any) {
+    if (err instanceof ApiFail) throw new ApiFail(err.kind, err.message, sentTo());
+    throw new ApiFail("format", `unexpected error while reading the answer: ${err?.message ?? err}`, sentTo());
+  }
+}
+
+/** The answer to `question` in a chat's newest turn, once complete. Throws
+ *  `lost` when the newest turn is another question: Gemini did not keep it. */
+async function apiReadAnswer(s: ApiSession, cid: string, question: string, waitMs: number): Promise<string> {
+  apiFault("read");
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const turn = await apiNewestTurn(s, cid);
+    const asked = dig(turn, 2, 0, 0);
+    if (typeof asked !== "string") throw new ApiFail("format", `could not read the latest turn of ${cid} (hNvQHb)`);
+    if (!sameText(asked, question)) throw new ApiFail("lost", "Gemini did not keep the question");
+    const cand = dig(turn, 3, 0, 0);
+    if (dig(cand, 8, 0) === 2) {
+      const text = apiCleanText(cand);
+      if (!text) throw new ApiFail("skip", "the answer has no text (an image or a card?)");
+      return text;
+    }
+    if (Date.now() >= deadline) throw new ApiFail("net", "the answer did not complete in time");
+    await sleep(1_500);
+  }
+}
+
+type ApiState = { lastOk?: number; lastFailure?: { at: number; reason: string } };
+
+function readApiState(): ApiState {
+  try {
+    return JSON.parse(readFileSync(API_STATE, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+function writeApiState(patch: ApiState): void {
+  try {
+    mkdirSync(CACHE_DIR, { recursive: true, mode: 0o700 });
+    const tmp = `${API_STATE}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ ...readApiState(), ...patch }));
+    renameSync(tmp, API_STATE);
+  } catch {}
+}
+
+/** The last web API attempt failed on a changed format (and nothing worked since). */
+function apiBroken(): ApiState["lastFailure"] | null {
+  const st = readApiState();
+  return st.lastFailure && st.lastFailure.at > (st.lastOk ?? 0) ? st.lastFailure : null;
+}
+
+/** Chat the web API should continue ("" = a new one), or null when the
+ *  request is one only the browser handles. */
+function apiTarget(opts: Options): string | null {
+  if (opts.browser || opts.headed || opts.reseed || !opts.question) return null;
+  if (opts.transcript || opts.list || opts.search || opts.last) return null;
+  if (!opts.session) return "";
+  const url = directSessionUrl(opts.session) ?? (() => {
+    const hit = matchSessionCache(opts.session!);
+    return hit ? `${ORIGIN}/app/${hit.id}` : null;
+  })();
+  const id = url?.match(/\/app\/([0-9a-z]+)/i)?.[1];
+  return id ? `c_${id}` : null;
+}
+
+type Printer = ReturnType<typeof makePrinter>;
+
+/** Gemini may have the question but its answer was lost: read it back,
+ *  through the API, else through the browser. Asks again only when Gemini
+ *  verifiably did not keep the question. */
+async function recoverAnswer(
+  opts: Options,
+  t0: number,
+  s: ApiSession | null,
+  sentTo: string,
+  printer: Printer,
+  view: (md: string) => string
+): Promise<number> {
+  const known = sentTo !== API_NEW_CHAT;
+  const id = known ? sentTo.replace(/^c_/, "") : "";
+  if (s && known) {
+    try {
+      const answer = await apiReadAnswer(s, sentTo, opts.question, Math.min(opts.timeoutMs, API_RECOVER_WAIT_MS));
+      note("the question had already reached Gemini; read its answer back instead of asking again");
+      printer.finish(view(answer));
+      writeChatFile(opts, { id, title: readSessionCache().find((c) => c.id === id)?.title ?? "" });
+      const error = isErrorAnswer(answer);
+      if (opts.json) console.log(JSON.stringify({ ok: !error, question: opts.question, answer: view(answer), error, url: `${ORIGIN}/app/${id}`, recovered: true }, null, 2));
+      return error ? 2 : 0;
+    } catch (err: any) {
+      if (err instanceof ApiFail && err.kind === "lost") {
+        note("Gemini did not keep the question; asking it with the browser");
+        printer.endLine();
+        return runBrowser(opts, t0);
+      }
+      log(opts, `reading the answer through the web API failed: ${err?.message ?? err}`);
+    }
+  }
+  note("the question had already reached Gemini; reading its answer with the browser instead of asking again");
+  printer.endLine();
+  const where = known ? { session: id, last: false } : { session: undefined, last: true };
+  return runBrowser({ ...opts, ...where, question: "", fresh: false, transcript: true, answerTo: opts.question }, t0);
+}
+
+/** Ask through the web API. Returns null when the browser should take over. */
+async function runViaApi(opts: Options, t0: number): Promise<number | null> {
+  const target = apiTarget(opts);
+  if (target === null) return null;
+  const printer = makePrinter(opts);
+  const view = (md: string) => (opts.markdown ? md : markdownToPlain(md));
+  let streamed = false;
+  let s: ApiSession | null = null;
+  let answered = ""; // chat holding an answered question: never ask it again
+  try {
+    apiFault("start");
+    s = await apiInit(apiCookies(opts.profile));
+    log(opts, `web API ready in ${Date.now() - t0}ms`);
+    const meta = target ? await apiLatestTurn(s, target) : [];
+    if (target) log(opts, `continuing ${target}`);
+    const generate = (m: string[]) =>
+      apiGenerate(s!, opts.question, m, opts.timeoutMs, (text) => {
+        if (!streamed) log(opts, `first text after ${Date.now() - t0}ms`);
+        streamed = true;
+        printer.push(view(text));
+      }, (msg) => log(opts, msg));
+    let r = await generate(meta);
+    answered = r.cid || API_NEW_CHAT;
+    if (r.error && !r.final && r.cid) {
+      // Same as the browser path: one more try in the same chat.
+      log(opts, "provider returned an error, retrying once");
+      await sleep(500);
+      r = await generate(await apiLatestTurn(s, r.cid));
+    }
+    apiFault("sent", r.cid);
+    printer.finish(view(r.answer));
+    writeApiState({ lastOk: Date.now() });
+
+    const id = r.cid.replace(/^c_/, "");
+    const url = `${ORIGIN}/app/${id}`;
+    if (opts.chatFile && id) {
+      let title = readSessionCache().find((c) => c.id === id)?.title ?? "";
+      if (!title) title = await apiChatTitle(s, r.cid, target ? 0 : 3_000).catch(() => "");
+      if (title) upsertSessionCache({ id, title, url });
+      writeChatFile(opts, { id, title });
+    }
+    if (opts.json) {
+      const answer = view(r.answer);
+      console.log(JSON.stringify({ ok: !r.error, question: opts.question, answer, error: r.error, ms: Date.now() - t0, chars: answer.length, url, via: "api" }, null, 2));
+    }
+    log(opts, `done in ${Date.now() - t0}ms total (web API)`);
+    if (r.error) {
+      warn("provider returned an error message");
+      return 2;
+    }
+    return 0;
+  } catch (err: any) {
+    // Anything unexpected (a TypeError on a changed shape, say) counts as format.
+    const f = err instanceof ApiFail ? err : new ApiFail("format", `unexpected error: ${err?.message ?? err}`);
+    const sentTo = f.sentTo || answered;
+    printer.cancel();
+    if (f.kind === "auth") {
+      log(opts, `web API: ${f.message}; the browser will refresh the session`);
+    } else if (f.kind === "skip") {
+      log(opts, `web API: ${f.message}; using the browser`);
+    } else if (f.kind === "net") {
+      warn(`web API unavailable (${f.message})${sentTo ? "" : "; using the browser"}`);
+    } else {
+      writeApiState({ lastFailure: { at: Date.now(), reason: f.message } });
+      warn(
+        `Gemini's web API no longer matches this client: ${f.message}.\n` +
+          `  To fix it, update the "Web API" section of ${Bun.main}\n` +
+          `  from ${API_REFERENCE}. Until then, --browser skips the web API.` +
+          (sentTo ? "" : `\n  Using the browser for this question (slower, ~500 MB).`)
+      );
+    }
+    if (sentTo) return recoverAnswer(opts, t0, s, sentTo, printer, view);
+    printer.endLine();
+    return null;
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * Background browser: one headless Chromium shared between invocations
  * over a unix socket, with an idle timeout.
  * ------------------------------------------------------------------ */
 
@@ -2148,6 +2810,7 @@ async function runViaServer(opts: Options, t0: number): Promise<number | null> {
           last: opts.last,
           fresh: opts.fresh,
           transcript: opts.transcript,
+          settle: opts.answerTo !== undefined,
           markdown: opts.markdown,
           chat: !!opts.chatFile,
           timeoutMs: opts.timeoutMs,
@@ -2175,10 +2838,10 @@ async function runViaServer(opts: Options, t0: number): Promise<number | null> {
   }
 
   if (res.kind === "transcript") {
-    printTranscript(res.turns, opts, res.url);
+    const code = printTranscript(res.turns, opts, res.url);
     writeChatFile(opts, res.chat);
     log(opts, `transcript: ${res.turns.length} messages`);
-    return 0;
+    return code;
   }
 
   const f = res.frame;
@@ -2441,6 +3104,7 @@ async function serve(opts: Options): Promise<number> {
       if (req.session || req.last) await ensureSignedIn(send, nav);
 
       if (req.transcript) {
+        if (req.settle) await waitForGeneration(page, reqOpts.timeoutMs);
         log(reqOpts, "reading transcript");
         const turns = await readTranscript(page, reqOpts.markdown);
         const chat = req.chat ? await currentChat(page, 300) : null;
@@ -2557,12 +3221,17 @@ async function main(): Promise<number> {
     }
   }
 
+  const viaApi = await runViaApi(opts, t0);
+  if (viaApi !== null) return viaApi;
+  return runBrowser(opts, t0);
+}
+
+async function runBrowser(opts: Options, t0: number): Promise<number> {
   if (!opts.noServer && !opts.headed) {
     if (opts.serverTimeoutMs > 0) await ensureServer(opts);
     const viaServer = await runViaServer(opts, t0);
     if (viaServer !== null) return viaServer;
   }
-
   return runDirect(opts, t0);
 }
 
