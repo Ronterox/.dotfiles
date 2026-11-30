@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# gemini — interactive prompt on top of gemini.ts. With arguments it is just
+# gemini.ts ("gemini 'question'", "gemini --list", ...).
+
+if [[ $# -gt 0 ]]; then
+	exec gemini.ts "$@"
+fi
+
+if [[ -t 0 && -z "$RLWRAP_IN_USE" ]] && command -v rlwrap >/dev/null 2>&1; then
+	inputrc="${TMPDIR:-/tmp}/.gemini_inputrc_${UID:-$(id -u)}"
+	cat <<-"INRC" > "$inputrc"
+	$include /etc/inputrc
+	$include ~/.inputrc
+	"\ej": "\C-v\C-j"
+	"\e\C-j": "\C-v\C-j"
+	INRC
+	export RLWRAP_IN_USE=1 INPUTRC="$inputrc"
+	exec rlwrap -m \
+		-H ~/.gemini_history \
+		-f <(printf '%s\n' /resume /new /list /help /exit /status) \
+		-b " \t\n\"\\'\`@$><=;|&{(" \
+		"$0" "$@"
+fi
+
+CYAN=$(tput setaf 6)
+DIM=$(tput dim)
+NC=$(tput sgr0)
+
+# The chat this prompt talks to. Empty id: the next message starts a new chat.
+session_id=""
+session_title=""
+
+# gemini.ts reports the chat each call ended up in ("id<TAB>title") here.
+chat_file=$(mktemp "${TMPDIR:-/tmp}/gemini-chat.XXXXXX")
+trap 'rm -f "$chat_file"' EXIT
+
+load-chat() {
+	local id title
+	IFS=$'\t' read -r id title < "$chat_file" || return 0
+	[[ -n $id ]] || return 0
+	session_id=$id
+	session_title=${title:-$id}
+}
+
+short-title() {
+	local t=${session_title:-new chat}
+	((${#t} > 32)) && t="${t:0:31}…"
+	printf '%s' "$t"
+}
+
+set-window-title() {
+	printf '\033]0;gemini · %s\007' "$(short-title)" > /dev/tty
+}
+
+# "14:02:11 287s · 412.3 MB JavaScript Random Array…> "
+# The idle countdown and memory are read when the prompt is drawn.
+prompt-line() {
+	printf '%s%s %s%s%s%s %s>%s ' \
+		"$CYAN" "$(date +%H:%M:%S)" \
+		"$DIM" "$(gemini.ts --status --short 2>/dev/null || echo '?')" "$NC" "$CYAN" \
+		"$(short-title)" "$NC"
+}
+
+figlet "Gemini" | lolcat
+while set-window-title && IFS= read -rp "$(prompt-line)" prompt; do
+	while IFS= read -r -t 0.01 next_line; do
+		prompt+=$'\n'"$next_line"
+	done
+	[[ -z ${prompt//[[:space:]]/} ]] && continue
+
+	read -r cmd rest <<<"$prompt"
+	case $cmd in
+	/exit | /quit)
+		exit 0
+		;;
+	/list)
+		gemini.ts --list -v
+		;;
+	/new)
+		session_id="" session_title=""
+		echo "${DIM}the next message starts a new chat${NC}"
+		;;
+	/resume)
+		pick=$(gemini.ts --list | fzf --with-nth=2.. --query="$rest" --prompt="resume> ") || continue
+		[[ -z $pick ]] && continue
+		session_id=${pick%% *}
+		session_title=$(sed -E 's/^[^ ]+ +//' <<<"$pick")
+		: > "$chat_file"
+		gemini.ts --session "$session_id" --pretty --chat-file "$chat_file" -v --transcript
+		load-chat
+		;;
+	/status)
+		gemini.ts --status
+		;;
+	/help)
+		cat <<-EOF
+		/resume [text] - pick a recent chat (fzf) and show its transcript
+		/new           - start a new chat with the next message
+		/list          - list recent chats
+		/status        - background browser status
+		/help          - show this help message
+		/exit          - exit the program
+		EOF
+		;;
+	*)
+		args=(--pretty -v --chat-file "$chat_file")
+		[[ -n $session_id ]] && args+=(--session "$session_id")
+		: > "$chat_file"
+		gemini.ts "${args[@]}" -- "$prompt"
+		load-chat
+		;;
+	esac
+done

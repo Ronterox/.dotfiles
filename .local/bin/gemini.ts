@@ -29,7 +29,7 @@
  */
 
 import { Database } from "bun:sqlite";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, chmodSync, rmSync, openSync, writeSync, closeSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, chmodSync, rmSync, openSync, writeSync, closeSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -73,6 +73,10 @@ type Options = {
   stopServer: boolean;
   clearCache: boolean;
   status: boolean;
+  short: boolean;
+  markdown: boolean;
+  pretty: boolean;
+  chatFile?: string;
   logSink?: (msg: string) => void;
 };
 
@@ -141,6 +145,10 @@ Output:
       --no-stream     Do not print words while they arrive
       --stream        With --json, stream words to stderr
       --color WHEN    Colour diagnostics: auto (default), always, never
+  -m, --markdown      Answers as markdown source instead of plain text
+  -P, --pretty        Render markdown in the terminal (glow, else mq-view;
+                      override with GEMINI_RENDERER="cmd args")
+      --chat-file F   After the call, write "id<TAB>title" of the chat to F
 
 Background browser:
       --server-timeout SEC
@@ -150,6 +158,7 @@ Background browser:
       --stop-server   Stop the background browser for this profile and exit
       --clear-cache   Delete the cached chat list used for title lookups
       --status        Show background-browser and cache status, then exit
+      --short         With --status: one line, "<idle left> · <memory>"
 
 Other:
       --headed        Show the browser window
@@ -189,6 +198,9 @@ function parseArgs(argv: string[]): Options {
     stopServer: false,
     clearCache: false,
     status: false,
+    short: false,
+    markdown: false,
+    pretty: false,
   };
   const parts: string[] = [];
   for (let i = 0; i < argv.length; i++) {
@@ -225,6 +237,11 @@ function parseArgs(argv: string[]): Options {
       case "--stop-server": opts.stopServer = true; break;
       case "--clear-cache": opts.clearCache = true; break;
       case "--status": opts.status = true; break;
+      case "--short": opts.short = true; break;
+      case "-m": case "--markdown": opts.markdown = true; break;
+      case "-P": case "--pretty": opts.pretty = opts.markdown = true; break;
+      case "--chat-file": opts.chatFile = argv[++i] ?? usage(1); break;
+      case "--": parts.push(...argv.slice(i + 1)); i = argv.length; break;
       case "--serve": opts.serve = true; break;
       case "-p": case "--profile": opts.profile = argv[++i] ?? usage(1); break;
       case "-e": case "--executable": opts.executable = argv[++i] ?? usage(1); break;
@@ -243,19 +260,29 @@ function parseArgs(argv: string[]): Options {
   // A transcript defaults to the most recent chat.
   if (opts.transcript && !opts.session && !opts.last) opts.last = true;
   if (opts.json && opts.stream) opts.stream = false; // keep stdout valid JSON
+  // Rendering needs a terminal; piped output gets the markdown source.
+  if (opts.json || !process.stdout.isTTY) opts.pretty = false;
   return opts;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const START = Date.now();
 const fmtElapsed = (ms: number) => (ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(2)}s`);
+/** stderr, held back while the pretty preview owns the screen (it would be
+ *  erased by the next redraw), and flushed when the screen is restored. */
+let altScreen = false;
+const heldErr: string[] = [];
+const errWrite = (s: string) => {
+  if (altScreen) heldErr.push(s);
+  else process.stderr.write(s);
+};
 const log = (opts: Options, msg: string) => {
   if (opts.logSink) return opts.logSink(msg);
-  if (opts.verbose) process.stderr.write(`${dim("[gemini]")} ${dim(`+${fmtElapsed(Date.now() - START)}`)} ${msg}\n`);
+  if (opts.verbose) errWrite(`${dim("[gemini]")} ${dim(`+${fmtElapsed(Date.now() - START)}`)} ${msg}\n`);
 };
 /** Human-facing diagnostic on stderr, rustc-style. */
-const warn = (msg: string) => process.stderr.write(`${warnMessage(msg)}\n`);
-const note = (msg: string) => process.stderr.write(`${noteMessage(msg)}\n`);
+const warn = (msg: string) => errWrite(`${warnMessage(msg)}\n`);
+const note = (msg: string) => errWrite(`${noteMessage(msg)}\n`);
 
 /** True when a directory holds a usable Firefox session. */
 function hasSession(dir: string): boolean {
@@ -475,6 +502,54 @@ function playwrightCacheDir(): string | null {
   }
 }
 
+/** Memory of a process and all its descendants (the daemon's Firefox tree),
+ *  as PSS so pages shared between Firefox processes are not counted twice. */
+function processTreeMemory(root: number | null): { bytes: number; processes: number } {
+  if (!root) return { bytes: 0, processes: 0 };
+  const children = new Map<number, number[]>();
+  try {
+    for (const name of readdirSync("/proc")) {
+      if (!/^\d+$/.test(name)) continue;
+      try {
+        const stat = readFileSync(`/proc/${name}/stat`, "utf8");
+        const ppid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+        const list = children.get(ppid);
+        if (list) list.push(Number(name));
+        else children.set(ppid, [Number(name)]);
+      } catch {}
+    }
+  } catch {
+    return { bytes: 0, processes: 0 };
+  }
+  let kb = 0;
+  let processes = 0;
+  const todo = [root];
+  while (todo.length) {
+    const pid = todo.pop()!;
+    todo.push(...(children.get(pid) ?? []));
+    let mem = 0;
+    try {
+      mem = Number(readFileSync(`/proc/${pid}/smaps_rollup`, "utf8").match(/^Pss:\s+(\d+)/m)?.[1] ?? 0);
+    } catch {}
+    if (!mem) {
+      try {
+        mem = Number(readFileSync(`/proc/${pid}/status`, "utf8").match(/^VmRSS:\s+(\d+)/m)?.[1] ?? 0);
+      } catch {}
+    }
+    kb += mem;
+    processes++;
+  }
+  return { bytes: kb * 1024, processes };
+}
+
+/** "287s", "4m05s", "busy", "no timeout": time until the daemon exits idle. */
+function formatIdleLeft(info: any): string {
+  if (!info) return "?";
+  if (info.busy) return "busy";
+  if (info.idleLeftMs == null || info.idleLeftMs < 0) return "no timeout";
+  return `${Math.ceil(info.idleLeftMs / 1000)}s`;
+}
+
 function firefoxPidFor(profile: string): number | null {
   try {
     const out = Bun.spawnSync(["pgrep", "-f", `firefox.*${profile}`], { stdout: "pipe" });
@@ -516,9 +591,23 @@ async function queryDaemon(path: string, req: any, timeoutMs = 4_000): Promise<F
 async function showStatus(opts: Options): Promise<void> {
   const sock = socketPath(opts.profile);
   const running = await canConnect(sock);
+
+  // One line for shell prompts: no sign-in probe, no disk walk.
+  if (opts.short) {
+    const info = running ? (await queryDaemon(sock, { op: "status", quick: true }, 1_500))?.info : null;
+    const mem = processTreeMemory(running ? info?.pid ?? daemonPidFromLock(sock) : null);
+    if (opts.json) {
+      console.log(JSON.stringify({ running, idleLeftMs: info?.idleLeftMs ?? null, busy: !!info?.busy, memoryBytes: mem.bytes }));
+    } else {
+      console.log(running ? `${formatIdleLeft(info)} · ${formatBytes(mem.bytes)}` : "off");
+    }
+    return;
+  }
+
   const daemon = running ? await queryDaemon(sock, { op: "status" }) : null;
   const info = daemon?.info ?? null;
   const lockPid = daemonPidFromLock(sock);
+  const memory = processTreeMemory(running ? info?.pid ?? lockPid : null);
   const cache = fileInfo(SESSIONS_CACHE);
   const cached = readSessionCache();
   const profileSize = existsSync(opts.profile) ? pathSize(opts.profile) : 0;
@@ -529,6 +618,10 @@ async function showStatus(opts: Options): Promise<void> {
       pid: info?.pid ?? lockPid,
       uptimeMs: info?.uptimeMs ?? null,
       idleTimeoutMs: info?.idleMs ?? opts.serverTimeoutMs,
+      idleLeftMs: info?.idleLeftMs ?? null,
+      memoryBytes: memory.bytes,
+      memory: formatBytes(memory.bytes),
+      processes: memory.processes,
       booted: info?.booted ?? false,
       busy: info?.busy ?? 0,
       signedIn: info?.signedIn ?? null,
@@ -566,7 +659,9 @@ async function showStatus(opts: Options): Promise<void> {
   if (b.running) {
     console.log(label("  pid"), `${b.pid}${b.firefoxPid ? ` (firefox ${b.firefoxPid})` : ""}`);
     if (b.uptimeMs != null) console.log(label("  uptime"), formatDuration(b.uptimeMs));
-    console.log(label("  idle timeout"), `${b.idleTimeoutMs / 1000}s`);
+    const left = formatIdleLeft(info);
+    console.log(label("  idle timeout"), `${b.idleTimeoutMs / 1000}s${info ? ` (${left === "busy" ? "paused, busy" : `${left} left`})` : ""}`);
+    console.log(label("  memory"), `${b.memory} (${b.processes} processes)`);
     const auth = b.signedIn === true ? ", signed in" : b.signedIn === false ? ", signed out" : "";
     console.log(label("  state"), `${b.booted ? "browser loaded" : "starting"}${b.busy ? ", busy" : ""}${auth}`);
     if (b.pageUrl) console.log(label("  page"), b.pageUrl);
@@ -604,6 +699,44 @@ function writeSessionCache(sessions: Session[]): void {
     mkdirSync(CACHE_DIR, { recursive: true, mode: 0o700 });
     Bun.write(SESSIONS_CACHE, JSON.stringify({ updated: Date.now(), sessions }));
   } catch {}
+}
+
+/** Put one chat at the front of the cached list (e.g. a chat just created). */
+function upsertSessionCache(chat: Session): void {
+  writeSessionCache([chat, ...readSessionCache().filter((s) => s.id !== chat.id)]);
+}
+
+/** Id and sidebar title of the chat the page is on. A brand-new chat gets its
+ *  title shortly after the first answer, so wait up to `waitMs` for it. */
+async function currentChat(page: any, waitMs: number): Promise<{ id: string; title: string } | null> {
+  const id = String(page.url()).match(/\/app\/([0-9a-z]+)/i)?.[1];
+  if (!id) return null;
+  const cached = readSessionCache().find((s) => s.id === id);
+  if (cached?.title) return { id, title: cached.title };
+  const title: string = await page
+    .waitForFunction(
+      (id: string) => {
+        const a = document.querySelector(`a[href="/app/${id}"]`);
+        const t = ((a?.getAttribute("aria-label") || a?.textContent || "") as string).trim().replace(/\s+/g, " ");
+        return t || false;
+      },
+      id,
+      { timeout: Math.max(1, waitMs), polling: 200 }
+    )
+    .then((h: any) => h.jsonValue())
+    .catch(() => "");
+  if (title) upsertSessionCache({ id, title, url: `${ORIGIN}/app/${id}` });
+  return { id, title: title || "" };
+}
+
+/** --chat-file: tell a wrapper which chat it is in, as "id<TAB>title". */
+function writeChatFile(opts: Options, chat: { id?: string; title?: string } | null | undefined): void {
+  if (!opts.chatFile || !chat?.id) return;
+  try {
+    writeFileSync(opts.chatFile, `${chat.id}\t${(chat.title ?? "").replace(/[\t\n]+/g, " ")}\n`);
+  } catch (err: any) {
+    warn(`could not write --chat-file: ${err?.message ?? err}`);
+  }
 }
 
 /** A cached chat whose title matches uniquely, or null if ambiguous/unknown. */
@@ -699,15 +832,18 @@ function printSessions(sessions: Session[], opts: Options): void {
 type Turn = { role: "user" | "model"; text: string };
 
 /** Every question/answer pair in the current conversation, in order. */
-async function readTranscript(page: any): Promise<Turn[]> {
+async function readTranscript(page: any, markdown = false): Promise<Turn[]> {
   await page
     .waitForSelector("div.conversation-container", { state: "attached", timeout: 20_000 })
     .catch(() => {});
+  if (markdown) await ensureMarkdown(page);
   // Long chats are virtualized: only a window of turns lives in the DOM at a
   // time. Scroll from bottom to top, harvesting each window and merging them
   // into one chronological list before extracting the text.
-  return page.evaluate(async () => {
+  return page.evaluate(async (markdown: boolean) => {
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const md = (window as any).__geminiMd;
+    const answerText = (el: any) => (el ? (markdown && md ? md(el) : (el.innerText || "").trim()) : "");
     const containers = () => Array.from(document.querySelectorAll("div.conversation-container"));
     const collapse = (s: string) => (s || "").replace(/\s+/g, " ").trim();
 
@@ -736,7 +872,7 @@ async function readTranscript(page: any): Promise<Turn[]> {
       containers()
         .map((c) => {
           const q = clean(((c.querySelector("user-query") as any)?.innerText || "") as string);
-          const a = ((c.querySelector("model-response message-content") as any)?.innerText || "").trim();
+          const a = answerText(c.querySelector("model-response message-content"));
           return { q, a };
         })
         .filter((x) => x.q || x.a);
@@ -800,12 +936,20 @@ async function readTranscript(page: any): Promise<Turn[]> {
       if (t.a) out.push({ role: "model", text: t.a });
     }
     return out;
-  });
+  }, markdown);
 }
 
 function printTranscript(turns: Turn[], opts: Options, url: string): void {
   if (opts.json) {
     console.log(JSON.stringify({ url, messages: turns }, null, 2));
+    return;
+  }
+  if (opts.pretty) {
+    const quote = (s: string) => s.replace(/^/gm, "> ").replace(/^> $/gm, ">");
+    const doc = turns
+      .map((t) => (t.role === "user" ? `## You\n\n${quote(t.text)}` : `## Gemini\n\n${t.text}\n\n---`))
+      .join("\n\n");
+    renderMarkdown(doc || "*(empty chat)*");
     return;
   }
   for (const t of turns) {
@@ -879,6 +1023,177 @@ async function resolveSession(page: any, ref: string, opts: Options): Promise<Se
   return hits[0];
 }
 
+/** Installs window.__geminiMd(el): markdown source for a rendered answer. */
+function installMarkdown(): void {
+  const w = window as any;
+  if (w.__geminiMd) return;
+
+  // UI chrome and anything Gemini itself leaves out of "copy response".
+  const SKIP = new Set([
+    "BUTTON", "MAT-ICON", "GEM-ICON", "GEM-ICON-BUTTON", "SCRIPT", "STYLE", "SVG", "TEMPLATE",
+    "SOURCES-CAROUSEL-INLINE", "SOURCE-FOOTNOTE", "SOURCE-INLINE-CHIP", "SOURCES-LIST",
+  ]);
+  const skip = (el: Element) =>
+    SKIP.has(el.tagName) ||
+    el.hasAttribute("hide-from-message-actions") ||
+    el.classList.contains("code-block-decoration") ||
+    el.classList.contains("cdk-visually-hidden");
+
+  const text = (el: Element) => ((el as any).textContent || "") as string;
+  const fence = (code: string) => {
+    let f = "```";
+    while (code.includes(f)) f += "`";
+    return f;
+  };
+  /** Wrap inline content in a marker, keeping outer spaces outside it. */
+  const wrap = (s: string, mark: string) => {
+    const m = s.match(/^(\s*)([\s\S]*?)(\s*)$/)!;
+    return m[2] ? `${m[1]}${mark}${m[2]}${mark}${m[3]}` : s;
+  };
+  const block = (s: string) => `\n\n${s.trim()}\n\n`;
+  const indent = (s: string, pad: string) => s.replace(/\n(?=.)/g, `\n${pad}`);
+  const cell = (el: Element) => conv(el).replace(/\s*\n\s*/g, " ").replace(/\|/g, "\\|").trim();
+
+  const list = (items: Element[], ordered: boolean, start = 1) =>
+    block(
+      items
+        .map((li, i) => {
+          const marker = ordered ? `${start + i}. ` : "- ";
+          const body = kids(li).trim().replace(/\n{3,}/g, "\n\n");
+          return marker + indent(body, " ".repeat(marker.length));
+        })
+        .join("\n")
+    );
+
+  const kids = (el: Node): string => Array.from(el.childNodes).map(conv).join("");
+
+  function conv(n: Node): string {
+    if (n.nodeType === 3) {
+      const t = n.nodeValue || "";
+      if (!/\S/.test(t)) return t.length ? " " : "";
+      // Gemini renders paragraphs pre-wrap: a newline in text is a line break.
+      return t.replace(/[ \t]*\n[ \t]*/g, "  \n").replace(/[ \t]+/g, " ");
+    }
+    if (n.nodeType !== 1) return "";
+    const el = n as Element;
+    if (skip(el)) return "";
+    const tag = el.tagName;
+
+    const math = el.getAttribute("data-math");
+    if (math != null) {
+      return el.classList.contains("math-block") || tag === "DIV" ? block(`$$\n${math}\n$$`) : `$${math}$`;
+    }
+    if (el.classList.contains("callout-container")) {
+      const title = el.querySelector(".callout-title");
+      const body = Array.from(el.querySelectorAll(".callout-content > :not(.callout-title)")).map(conv).join("");
+      const inner = (title ? `**${text(title).trim()}**\n\n` : "") + body.trim();
+      return block(inner.replace(/^/gm, "> ").replace(/^> $/gm, ">"));
+    }
+    if (el.classList.contains("sequence-container")) {
+      const steps = Array.from(el.querySelectorAll(".sequence-event"));
+      return block(
+        steps
+          .map((s, i) => {
+            const title = text(s.querySelector(".sequence-event-title") || s).trim();
+            const sub = s.querySelector(".sequence-event-subtitle");
+            const desc = s.querySelector(".sequence-event-description");
+            const body = desc
+              ? Array.from(desc.childNodes)
+                  .filter((c) => !(c as Element).classList?.contains("only-show-to-message-actions"))
+                  .map(conv)
+                  .join("")
+                  .trim()
+                  .replace(/\n{3,}/g, "\n\n")
+              : "";
+            const head = `${i + 1}. **${title}**${sub ? ` *(${text(sub).trim()})*` : ""}`;
+            return body ? `${head}\n\n   ${indent(body, "   ")}` : head;
+          })
+          .join("\n\n")
+      );
+    }
+    if (tag === "ELICITATIONS") {
+      const head = el.querySelector(".elicitations-message");
+      const items = Array.from(el.querySelectorAll(".elicitation-label")).map((l) => `- ${text(l).trim()}`);
+      if (!items.length) return "";
+      return block(`${head ? `*${text(head).trim()}*\n\n` : ""}${items.join("\n")}`);
+    }
+
+    switch (tag) {
+      case "H1": case "H2": case "H3": case "H4": case "H5": case "H6":
+        return block(`${"#".repeat(Number(tag[1]))} ${kids(el).replace(/\s+/g, " ").trim()}`);
+      case "P":
+        return block(kids(el));
+      case "BR":
+        return "  \n";
+      case "HR":
+        return block("---");
+      case "B": case "STRONG":
+        return wrap(kids(el), "**");
+      case "I": case "EM":
+        return wrap(kids(el), "*");
+      case "S": case "DEL": case "STRIKE":
+        return wrap(kids(el), "~~");
+      case "CODE": {
+        const t = text(el);
+        const tick = t.includes("`") ? "``" : "`";
+        return t ? `${tick}${t}${tick}` : "";
+      }
+      case "PRE": {
+        const code = text(el).replace(/\n+$/, "");
+        const host = el.closest("code-block");
+        const label = host?.querySelector(".code-block-decoration > span");
+        const cls = el.querySelector("code")?.className.match(/language-([\w+#-]+)/)?.[1];
+        const lang = (cls || (label ? text(label).trim() : "")).toLowerCase().replace(/\s+/g, "");
+        const f = fence(code);
+        return block(`${f}${lang}\n${code}\n${f}`);
+      }
+      case "A": {
+        const href = el.getAttribute("href") || "";
+        const label = kids(el).trim();
+        if (!href || href.startsWith("javascript:")) return label;
+        return label && label !== href ? `[${label}](${href})` : `<${href}>`;
+      }
+      case "IMG": {
+        const alt = el.getAttribute("alt") || "";
+        const src = el.getAttribute("src") || "";
+        return src.startsWith("http") ? `![${alt}](${src})` : alt;
+      }
+      case "UL":
+        return list(Array.from(el.children).filter((c) => c.tagName === "LI"), false);
+      case "OL":
+        return list(
+          Array.from(el.children).filter((c) => c.tagName === "LI"),
+          true,
+          Number(el.getAttribute("start")) || 1
+        );
+      case "BLOCKQUOTE":
+        return block(kids(el).trim().replace(/^/gm, "> ").replace(/^> $/gm, ">"));
+      case "TABLE": {
+        const rows = Array.from(el.querySelectorAll("tr")).map((tr) =>
+          Array.from(tr.children).filter((c) => c.tagName === "TD" || c.tagName === "TH").map(cell)
+        );
+        if (!rows.length) return "";
+        const width = Math.max(...rows.map((r) => r.length));
+        const line = (r: string[]) => `| ${[...r, ...Array(width - r.length).fill("")].join(" | ")} |`;
+        return block([line(rows[0]), `|${" --- |".repeat(width)}`, ...rows.slice(1).map(line)].join("\n"));
+      }
+      default:
+        return kids(el);
+    }
+  }
+
+  w.__geminiMd = (root: Element) =>
+    conv(root)
+      .replace(/^[ \t]+$/gm, "")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+}
+
+/** The converter lives on window, so install it again after any navigation. */
+async function ensureMarkdown(page: any): Promise<void> {
+  await page.evaluate(installMarkdown).catch(() => {});
+}
+
 type StreamState = {
   printed: string;
   latest: string;
@@ -913,11 +1228,12 @@ async function attachStream(
   name: string,
   onText: (text: string) => void,
   key: string,
-  baseline: number
+  baseline: number,
+  markdown: boolean
 ): Promise<void> {
   await page.exposeBinding(name, (_src: any, text: string) => onText(text));
   await page.evaluate(
-    ({ emitName, key, baseline }: { emitName: string; key: string; baseline: number }) => {
+    ({ emitName, key, baseline, markdown }: { emitName: string; key: string; baseline: number; markdown: boolean }) => {
       const w = window as any;
       if (w.__geminiObs) w.__geminiObs.disconnect();
       w.__geminiWait = null;
@@ -934,7 +1250,7 @@ async function attachStream(
         const turn = findTurn(key, baseline);
         const mc = turn ? turn.querySelector("model-response message-content") : null;
         // Emit nothing until our turn exists: never print a previous answer.
-        if (mc) w[emitName]((mc.innerText || "").trim());
+        if (mc) w[emitName](markdown && w.__geminiMd ? w.__geminiMd(mc) : (mc.innerText || "").trim());
       };
       let pending = false;
       const schedule = () => {
@@ -949,11 +1265,93 @@ async function attachStream(
       w.__geminiObs.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
       read();
     },
-    { emitName: name, key, baseline }
+    { emitName: name, key, baseline, markdown }
   );
 }
 
+/* ------------------------------------------------------------------ *
+ * Pretty output: while the answer streams, a live preview of its tail
+ * is drawn on the terminal's alternate screen; once it is complete the
+ * screen is restored and the whole answer is rendered as markdown into
+ * the normal scrollback.
+ * ------------------------------------------------------------------ */
+
+function enterAltScreen(): void {
+  if (altScreen) return;
+  altScreen = true;
+  process.stdout.write("\x1b[?1049h\x1b[?25l");
+}
+function leaveAltScreen(): void {
+  if (!altScreen) return;
+  altScreen = false;
+  process.stdout.write("\x1b[?25h\x1b[?1049l");
+  if (heldErr.length) process.stderr.write(heldErr.splice(0).join(""));
+}
+process.on("exit", leaveAltScreen);
+
+/** Renderer for markdown on this terminal: GEMINI_RENDERER, else glow, else mq-view. */
+function rendererCommand(): string[] | null {
+  const custom = process.env.GEMINI_RENDERER?.trim();
+  if (custom) return custom.split(/\s+/);
+  const cols = process.stdout.columns || 80;
+  if (Bun.which("glow")) return ["glow", "-w", String(Math.min(cols, 120)), "-"];
+  if (Bun.which("mq-view")) return ["mq-view"];
+  return null;
+}
+
+function renderMarkdown(md: string): void {
+  const cmd = rendererCommand();
+  if (cmd) {
+    try {
+      // Once it has started it may have written part of the answer, so a
+      // failing renderer is not followed by a second, raw copy.
+      Bun.spawnSync(cmd, { stdin: Buffer.from(md + "\n"), stdout: "inherit", stderr: "inherit" });
+      return;
+    } catch {}
+  }
+  process.stdout.write(md + "\n");
+}
+
+/** Redraw the alternate screen with as much of the answer's tail as fits. */
+function drawPreview(text: string, startedAt: number): void {
+  const cols = process.stdout.columns || 80;
+  const rows = process.stdout.rows || 24;
+  const budget = Math.max(1, rows - 2);
+  const lines = text.split("\n");
+  const shown: string[] = [];
+  let used = 0;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const h = Math.max(1, Math.ceil(Bun.stringWidth(lines[i]) / cols));
+    if (used + h > budget) {
+      // A paragraph taller than the screen: show the end of it.
+      if (!shown.length) shown.push(lines[i].slice(-budget * cols));
+      break;
+    }
+    shown.unshift(lines[i]);
+    used += h;
+  }
+  const secs = ((Date.now() - startedAt) / 1000).toFixed(1);
+  const header = outDim(`gemini · ${secs}s · ${text.length} chars`);
+  process.stdout.write(`\x1b[H\x1b[J${header}\n\n${shown.join("\n")}`);
+}
+
 function makePrinter(opts: Options) {
+  if (opts.pretty) return makePrettyPrinter(opts);
+  // Markdown changes before its closing markers (fences, **, tables), so it
+  // cannot be streamed as appended deltas: print it once, complete.
+  if (!opts.stream || opts.markdown) {
+    const state: StreamState = { printed: "", latest: "" };
+    return {
+      state,
+      push: (text: string) => {
+        state.latest = text;
+      },
+      finish: (final: string) => {
+        state.latest = state.printed = final;
+        if (!opts.json && final) process.stdout.write(final + "\n");
+      },
+    };
+  }
   const state: StreamState = { printed: "", latest: "" };
   const sink = opts.json ? process.stderr : process.stdout;
   const collapse = (s: string) => s.replace(/\s+/g, " ").trim();
@@ -1018,6 +1416,40 @@ function makePrinter(opts: Options) {
   };
 }
 
+function makePrettyPrinter(opts: Options) {
+  const state: StreamState = { printed: "", latest: "" };
+  const startedAt = Date.now();
+  let timer: any = null;
+  let lastDraw = 0;
+  const draw = () => {
+    timer = null;
+    lastDraw = Date.now();
+    drawPreview(state.latest, startedAt);
+  };
+  for (const [sig, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]] as const) {
+    process.once(sig, () => {
+      leaveAltScreen();
+      process.exit(code);
+    });
+  }
+  return {
+    state,
+    push: (text: string) => {
+      state.latest = text;
+      if (!opts.stream || !text) return;
+      enterAltScreen();
+      if (!timer) timer = setTimeout(draw, Math.max(0, 80 - (Date.now() - lastDraw)));
+    },
+    finish: (final: string) => {
+      if (timer) clearTimeout(timer);
+      timer = null;
+      leaveAltScreen();
+      state.latest = state.printed = final;
+      if (final) renderMarkdown(final);
+    },
+  };
+}
+
 /**
  * Completion detection, checked on every animation frame:
  *   1. The "Stop response" control is present while generating and gone when
@@ -1028,7 +1460,13 @@ function makePrinter(opts: Options) {
  *      only as a long safety net for responses that never render that row.
  * Always reads from the turn that matches `key`, never from an older answer.
  */
-async function waitForAnswer(page: any, timeoutMs: number, key: string, baseline: number): Promise<string> {
+async function waitForAnswer(
+  page: any,
+  timeoutMs: number,
+  key: string,
+  baseline: number,
+  markdown = false
+): Promise<string> {
   let settled = false;
   await page
     .waitForFunction(
@@ -1114,7 +1552,8 @@ async function waitForAnswer(page: any, timeoutMs: number, key: string, baseline
   await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
 
   return page.evaluate(
-    ({ key, baseline }: { key: string; baseline: number }) => {
+    ({ key, baseline, markdown }: { key: string; baseline: number; markdown: boolean }) => {
+      const md = (window as any).__geminiMd;
       const norm = (s: string) => (s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
       const hits: Element[] = [];
       for (const c of document.querySelectorAll("div.conversation-container")) {
@@ -1123,9 +1562,10 @@ async function waitForAnswer(page: any, timeoutMs: number, key: string, baseline
       }
       const turn = hits.length > baseline ? hits[hits.length - 1] : null;
       const mc = turn ? turn.querySelector("model-response message-content") : null;
-      return mc ? (mc.innerText || "").trim() : "";
+      if (!mc) return "";
+      return markdown && md ? md(mc) : (mc.innerText || "").trim();
     },
-    { key, baseline }
+    { key, baseline, markdown }
   );
 }
 
@@ -1177,6 +1617,7 @@ async function ask(page: any, question: string, opts: Options, t0: number, sink?
   // How many turns already match this question (normally 0).
   const baseline = await countMatchingTurns(page, key);
 
+  if (opts.markdown) await ensureMarkdown(page);
   const out = sink ?? makePrinter(opts);
   let firstToken = 0;
   await attachStream(
@@ -1190,7 +1631,8 @@ async function ask(page: any, question: string, opts: Options, t0: number, sink?
       out.push(text);
     },
     key,
-    baseline
+    baseline,
+    opts.markdown
   );
 
   log(opts, "submitting");
@@ -1222,7 +1664,7 @@ async function ask(page: any, question: string, opts: Options, t0: number, sink?
   if (!started) throw new Error("Gemini never started answering (submit failed?)");
   log(opts, "request accepted; waiting for the answer");
 
-  const answer = await waitForAnswer(page, opts.timeoutMs, key, baseline);
+  const answer = await waitForAnswer(page, opts.timeoutMs, key, baseline, opts.markdown);
   log(opts, `answer complete (${answer.length} chars)`);
   out.finish(answer);
   return { answer, ms: Date.now() - t0 };
@@ -1362,13 +1804,15 @@ async function runDirect(opts: Options, t0: number): Promise<number> {
 
     if (opts.transcript) {
       log(opts, "reading transcript");
-      const turns = await readTranscript(page);
+      const turns = await readTranscript(page, opts.markdown);
       printTranscript(turns, opts, page.url());
+      if (opts.chatFile) writeChatFile(opts, await currentChat(page, 300));
       log(opts, `transcript: ${turns.length} messages`);
       return 0;
     }
 
     if (!opts.question) {
+      if (opts.chatFile) writeChatFile(opts, await currentChat(page, 300));
       // Session switch with no question: report where we landed.
       if (opts.json) console.log(JSON.stringify({ url: page.url() }, null, 2));
       else console.log(page.url());
@@ -1376,6 +1820,7 @@ async function runDirect(opts: Options, t0: number): Promise<number> {
     }
 
     const { answer, error } = await askWithRetry(page, opts.question, opts, t0);
+    if (opts.chatFile) writeChatFile(opts, await currentChat(page, opts.session || opts.last ? 500 : 3_000));
 
     if (opts.json) {
       console.log(
@@ -1521,6 +1966,7 @@ async function runViaServer(opts: Options, t0: number): Promise<number | null> {
   log(opts, "using background browser");
 
   const printer = makePrinter(opts);
+  let doneFrame: Frame | null = null;
   let resolveResult: (v: any) => void = () => {};
   const result = new Promise<any>((r) => {
     resolveResult = r;
@@ -1531,7 +1977,7 @@ async function runViaServer(opts: Options, t0: number): Promise<number | null> {
     sock = await openFrames(path, (f) => {
       switch (f.t) {
         case "log":
-          if (opts.verbose) process.stderr.write(`${dim("[gemini]")} ${dim(`+${fmtElapsed(Date.now() - t0)}`)} ${f.msg}\n`);
+          if (opts.verbose) errWrite(`${dim("[gemini]")} ${dim(`+${fmtElapsed(Date.now() - t0)}`)} ${f.msg}\n`);
           break;
         case "text":
           printer.push(String(f.v ?? ""));
@@ -1540,17 +1986,21 @@ async function runViaServer(opts: Options, t0: number): Promise<number | null> {
           resolveResult({ kind: "sessions", sessions: f.sessions ?? [] });
           break;
         case "transcript":
-          resolveResult({ kind: "transcript", turns: f.turns ?? [], url: f.url });
+          resolveResult({ kind: "transcript", turns: f.turns ?? [], url: f.url, chat: f.chat });
           break;
         case "done":
           printer.finish(String(f.answer ?? ""));
-          resolveResult({ kind: "done", frame: f });
+          doneFrame = f;
+          if (!f.chatFollows) resolveResult({ kind: "done", frame: f });
+          break;
+        case "chat":
+          if (doneFrame) resolveResult({ kind: "done", frame: { ...doneFrame, chat: f.chat } });
           break;
         case "fail":
           resolveResult({ kind: "fail", message: f.message });
           break;
         case "__closed":
-          resolveResult({ kind: "closed" });
+          resolveResult(doneFrame ? { kind: "done", frame: doneFrame } : { kind: "closed" });
           break;
       }
     });
@@ -1580,6 +2030,8 @@ async function runViaServer(opts: Options, t0: number): Promise<number | null> {
           last: opts.last,
           fresh: opts.fresh,
           transcript: opts.transcript,
+          markdown: opts.markdown,
+          chat: !!opts.chatFile,
           timeoutMs: opts.timeoutMs,
           ...idle,
         };
@@ -1606,11 +2058,13 @@ async function runViaServer(opts: Options, t0: number): Promise<number | null> {
 
   if (res.kind === "transcript") {
     printTranscript(res.turns, opts, res.url);
+    writeChatFile(opts, res.chat);
     log(opts, `transcript: ${res.turns.length} messages`);
     return 0;
   }
 
   const f = res.frame;
+  writeChatFile(opts, f.chat);
   if (!opts.question) {
     if (opts.json) console.log(JSON.stringify({ url: f.url }, null, 2));
     else console.log(f.url);
@@ -1657,6 +2111,7 @@ async function serve(opts: Options): Promise<number> {
   let page: any = null;
   let server: any = null;
   let idleTimer: any = null;
+  let idleDeadline = 0;
   let busy = 0;
   let ready: Promise<void> | null = null;
   let signInChecked = false;
@@ -1681,7 +2136,9 @@ async function serve(opts: Options): Promise<number> {
 
   const armIdle = () => {
     if (idleTimer) clearTimeout(idleTimer);
+    idleDeadline = 0;
     if (!opts.serverTimeoutMs) return;
+    idleDeadline = Date.now() + opts.serverTimeoutMs;
     idleTimer = setTimeout(() => {
       // Never cut a live request; it re-arms when the request finishes.
       if (busy > 0) return;
@@ -1741,37 +2198,39 @@ async function serve(opts: Options): Promise<number> {
         sock.write(JSON.stringify(f) + "\n");
       } catch {}
     };
-    busy++;
-    if (idleTimer) clearTimeout(idleTimer);
-
-    const reqOpts: Options = {
-      ...opts,
-      timeoutMs: Number(req.timeoutMs) || opts.timeoutMs,
-      logSink: (msg) => send({ t: "log", msg }),
-    };
-    log(reqOpts, `request: ${req.op}${req.transcript ? " (transcript)" : ""}`);
-    if (Number.isFinite(Number(req.idleMs)) && Number(req.idleMs) > 0) {
-      opts.serverTimeoutMs = Number(req.idleMs);
-    }
-
     if (req.op === "status") {
-      // Answer without booting anything.
-      const signedIn = page ? await checkSignedIn(1_500) : false;
+      // Answer without booting anything, and without touching the idle clock:
+      // a prompt polling status must not keep the browser alive forever.
+      const signedIn = page && !req.quick ? await checkSignedIn(1_500) : null;
       send({
         t: "status",
         info: {
           pid: process.pid,
           uptimeMs: Date.now() - t0,
           idleMs: opts.serverTimeoutMs,
-          busy: Math.max(0, busy - 1),
+          idleLeftMs: busy > 0 ? null : opts.serverTimeoutMs ? Math.max(0, idleDeadline - Date.now()) : -1,
+          busy,
           booted: !!page,
           url: page ? page.url() : null,
           signedIn,
         },
       });
-      busy--;
-      if (busy === 0) armIdle();
       return;
+    }
+
+    busy++;
+    if (idleTimer) clearTimeout(idleTimer);
+    idleDeadline = 0;
+
+    const reqOpts: Options = {
+      ...opts,
+      markdown: !!req.markdown,
+      timeoutMs: Number(req.timeoutMs) || opts.timeoutMs,
+      logSink: (msg) => send({ t: "log", msg }),
+    };
+    log(reqOpts, `request: ${req.op}${req.transcript ? " (transcript)" : ""}`);
+    if (Number.isFinite(Number(req.idleMs)) && Number(req.idleMs) > 0) {
+      opts.serverTimeoutMs = Number(req.idleMs);
     }
 
     try {
@@ -1827,13 +2286,15 @@ async function serve(opts: Options): Promise<number> {
 
       if (req.transcript) {
         log(reqOpts, "reading transcript");
-        const turns = await readTranscript(page);
-        send({ t: "transcript", turns, url: page.url() });
+        const turns = await readTranscript(page, reqOpts.markdown);
+        const chat = req.chat ? await currentChat(page, 300) : null;
+        send({ t: "transcript", turns, url: page.url(), chat });
         return;
       }
 
       if (!req.question) {
-        send({ t: "done", answer: "", url: page.url(), error: false, ms: Date.now() - t0 });
+        const chat = req.chat ? await currentChat(page, 300) : null;
+        send({ t: "done", answer: "", url: page.url(), error: false, ms: Date.now() - t0, chat });
         return;
       }
 
@@ -1843,7 +2304,9 @@ async function serve(opts: Options): Promise<number> {
         finish: () => {},
       };
       const { answer, error, ms } = await askWithRetry(page, req.question, reqOpts, reqStart, sink);
-      send({ t: "done", answer, error, url: page.url(), ms });
+      send({ t: "done", answer, error, url: page.url(), ms, chatFollows: !!req.chat });
+      // The answer is on screen already; a new chat's title may take a moment.
+      if (req.chat) send({ t: "chat", chat: await currentChat(page, req.session || req.last ? 500 : 3_000) });
     } catch (err: any) {
       dirty = true;
       send({ t: "fail", message: err?.message ?? String(err) });
@@ -1867,6 +2330,11 @@ async function serve(opts: Options): Promise<number> {
         try {
           req = JSON.parse(line);
         } catch {
+          return;
+        }
+        // Status never touches the page, so it skips the queue.
+        if (req.op === "status") {
+          void handle(sock, req).catch(() => {});
           return;
         }
         // One page, so requests must run one at a time.
@@ -1933,6 +2401,7 @@ async function main(): Promise<number> {
 main()
   .then((code) => process.exit(code))
   .catch((err) => {
+    leaveAltScreen();
     process.stderr.write(`${errorMessage(err?.message ?? String(err))}\n`);
     process.exit(1);
   });
