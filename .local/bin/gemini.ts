@@ -2221,6 +2221,7 @@ async function serve(opts: Options): Promise<number> {
 
   const shutdown = async (code: number) => {
     if (idleTimer) clearTimeout(idleTimer);
+    if (purgeTimer) clearTimeout(purgeTimer);
     try {
       server?.stop(true);
     } catch {}
@@ -2266,6 +2267,43 @@ async function serve(opts: Options): Promise<number> {
     }
     await ready;
     for (const msg of startupLogs.splice(0)) send({ t: "log", msg });
+  };
+
+  /** Idle, Gemini's page keeps animating: ~40% of a core and memory swinging
+   *  by 150 MB. After a reply, collect garbage and pause animations until the
+   *  next request. Runs after the reply is sent, never during a request. */
+  let cdp: any = null;
+  let purgeTimer: any = null;
+  let paused = false;
+  const pageCdp = async () => (cdp ??= await context.newCDPSession(page));
+  const setAnimations = async (on: boolean) => {
+    const s = await pageCdp();
+    await s.send("Animation.enable");
+    await s.send("Animation.setPlaybackRate", { playbackRate: on ? 1 : 0 });
+    paused = !on;
+  };
+  const resumePage = async () => {
+    if (purgeTimer) clearTimeout(purgeTimer);
+    purgeTimer = null;
+    if (paused) await setAnimations(true).catch(() => void (cdp = null));
+  };
+  const schedulePurge = () => {
+    if (purgeTimer) clearTimeout(purgeTimer);
+    purgeTimer = setTimeout(() => {
+      purgeTimer = null;
+      // Through the queue, so it never overlaps a request.
+      queue = queue
+        .then(async () => {
+          if (!page || busy > 0) return;
+          const s = await pageCdp();
+          await s.send("HeapProfiler.collectGarbage");
+          await s.send("Memory.simulatePressureNotification", { level: "critical" });
+          await setAnimations(false);
+        })
+        .catch(() => {
+          cdp = null;
+        });
+    }, 2_000);
   };
 
   const checkSignedIn = async (ms: number) =>
@@ -2334,6 +2372,7 @@ async function serve(opts: Options): Promise<number> {
 
     try {
       await ensureReady(send);
+      await resumePage();
 
       if (req.op === "shutdown") {
         send({ t: "bye" });
@@ -2411,7 +2450,10 @@ async function serve(opts: Options): Promise<number> {
       send({ t: "fail", message: err?.message ?? String(err) });
     } finally {
       busy--;
-      if (busy === 0) armIdle();
+      if (busy === 0) {
+        armIdle();
+        if (req.op !== "shutdown") schedulePurge();
+      }
     }
   };
 
