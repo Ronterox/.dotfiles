@@ -745,6 +745,16 @@ alias record-silent='ffmpeg -f x11grab -video_size 1920x1080 -framerate 30 -i :1
 
 alias browser='uvx --with pyqt6,pyqt6-webengine qutebrowser'
 
+asmr() {
+	jq -r '.. | objects | select(.title? | strings | test("asmr"; "i")) | (.url // .source)' \
+		~/Backups/youtube/playlists/liked-videos.json | shuf | head -1
+}
+
+ytlink () {
+    cat $(ls --absolute ~/Backups/youtube/playlists/ | shuf | head -1) | jq -r '.. | .url? // empty' | shuf | head -1
+}
+
+
 bang() {
 	local opts selected search
 	opts="--gb --np --unsafe"
