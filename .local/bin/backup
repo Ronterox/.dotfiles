@@ -100,6 +100,10 @@ case "$1" in
             exit 1
         fi
         ;;
+    --dry|--dry-run)
+        echo "Running dry-run backup..."
+        borgdaily "$REPOSITORY" --dry-run
+        ;;
     --bitwarden)
         if bw_backup; then
             notify "Bitwarden backup successful!"
@@ -126,12 +130,13 @@ case "$1" in
         fi
         ;;
     -h|--help)
-        echo "Usage: backup [--show|--run|--bitwarden|--help]"
+        echo "Usage: backup [--show|--run|--dry|--bitwarden|--help]"
         echo "Backup your files to your external hard drive or cloud storage"
         echo
         echo "Options:"
         echo "  --show       Show the backup status"
         echo "  --run        Back up Bitwarden into pass, then run the borg backup"
+        echo "  --dry        Simulate the backup without creating an archive"
         echo "  --bitwarden  Only back up Bitwarden into pass"
         echo "  --help       Display this help and exit"
         ;;

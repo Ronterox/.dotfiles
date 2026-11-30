@@ -1,25 +1,119 @@
 #!/bin/bash
 
 # Configuration
-REPOSITORY="${1:-/default/path/to/a/repository}"
+REPOSITORY=""
+DRY_RUN=false
+
+for arg in "$@"; do
+    case "$arg" in
+        --dry|--dry-run)
+            DRY_RUN=true
+            ;;
+        *)
+            if [ -z "$REPOSITORY" ]; then
+                REPOSITORY="$arg"
+            fi
+            ;;
+    esac
+done
+
+REPOSITORY="${REPOSITORY:-/default/path/to/a/repository}"
 BACKUP_NAME="auto-{now}"  # auto-2024-01-15T10:30:00
 LOG_FILE="/var/log/borg-backup.log"
 
 # What to backup (add more as needed)
-BACKUP_DIRS="/home /etc /opt /var/www"
+BACKUP_DIRS="/home /etc /var/www"
 
 # Compression (lz4 is fast, zstd is good balance)
 COMPRESSION="lz4"
 
-# Start backup
-echo "Starting backup: $(date)" | sudo tee -a $LOG_FILE
+if [ "$(id -u)" -eq 0 ]; then
+    SUDO_CMD=""
+else
+    SUDO_CMD="sudo -E"
+fi
 
 if [ ! -d "$REPOSITORY" ]; then
-    echo "Error: Repository not found: $REPOSITORY" | sudo tee -a $LOG_FILE
+    echo "Error: Repository not found: $REPOSITORY" | $SUDO_CMD tee -a $LOG_FILE 2>/dev/null || echo "Error: Repository not found: $REPOSITORY"
     exit 1
 fi
 
-sudo -E borg create \
+EXCLUDES=(
+    --exclude-caches
+    # Dependencies and package caches
+    --exclude 'sh:**/node_modules'
+    --exclude 'sh:**/.npm'
+    --exclude 'sh:**/.bun/install/cache'
+    --exclude 'sh:**/.pnpm-store'
+    --exclude 'sh:**/.yarn/cache'
+    --exclude 'sh:**/.m2/repository'
+    --exclude 'sh:**/.gradle'
+    --exclude 'sh:**/.cargo/registry'
+    --exclude 'sh:**/.cargo/git'
+    --exclude 'sh:**/go/pkg/mod'
+    # Language version managers and toolchains (easily reinstalled)
+    --exclude 'sh:**/.asdf/installs'
+    --exclude 'sh:**/.nvm/versions'
+    --exclude 'sh:**/.bun/install/global'
+    --exclude 'sh:**/.local/share/uv'
+    --exclude 'sh:**/.sdkman/candidates'
+    # Editor language servers and tools
+    --exclude 'sh:**/.local/share/nvim/mason'
+    # Flatpak runtimes and app storage, Wine prefixes
+    --exclude 'sh:**/.local/share/flatpak'
+    --exclude 'sh:**/.var/app'
+    --exclude 'sh:**/.wine64'
+    --exclude 'sh:**/.wine'
+    # Third-party pre-built applications in /opt
+    --exclude 'opt/*'
+    --exclude '/opt/*'
+    # Python caches, virtual environments and uv
+    --exclude 'sh:**/__pycache__'
+    --exclude '*.pyc'
+    --exclude 'sh:**/.venv'
+    --exclude 'sh:**/venv'
+    --exclude 'sh:**/.uv'
+    --exclude 'sh:**/.pytest_cache'
+    --exclude 'sh:**/.mypy_cache'
+    --exclude 'sh:**/.ruff_cache'
+    # Build outputs and distribution directories
+    --exclude 'sh:**/target'
+    --exclude 'sh:**/build'
+    --exclude 'sh:**/dist'
+    --exclude 'sh:**/.turbo'
+    --exclude 'sh:**/.parcel-cache'
+    --exclude 'sh:**/.next/cache'
+    # General caches, temporary files and trash
+    --exclude 'sh:**/.cache'
+    --exclude 'sh:**/cache'
+    --exclude 'sh:**/Cache'
+    --exclude '*.tmp'
+    --exclude 'sh:**/*.tmp'
+    --exclude 'sh:**/.local/share/Trash'
+    --exclude 'sh:**/.Trash-*'
+    # System temporary and cache paths
+    --exclude '/var/cache/*'
+    --exclude '/var/tmp/*'
+)
+
+if [ "$DRY_RUN" = true ]; then
+    echo "=== Running Borg Backup (DRY RUN) ==="
+    $SUDO_CMD borg create \
+        --dry-run \
+        --filter AME \
+        --list \
+        --show-rc \
+        --compression $COMPRESSION \
+        "${EXCLUDES[@]}" \
+        "$REPOSITORY::$BACKUP_NAME" \
+        $BACKUP_DIRS
+    exit $?
+fi
+
+# Start backup
+echo "Starting backup: $(date)" | $SUDO_CMD tee -a $LOG_FILE
+
+$SUDO_CMD borg create \
     --progress \
     --verbose \
     --filter AME \
@@ -27,15 +121,12 @@ sudo -E borg create \
     --stats \
     --show-rc \
     --compression $COMPRESSION \
-    --exclude-caches \
-    --exclude '/home/*/.cache/*' \
-    --exclude '/var/cache/*' \
-    --exclude '/var/tmp/*' \
+    "${EXCLUDES[@]}" \
     "$REPOSITORY::$BACKUP_NAME" \
     $BACKUP_DIRS
 
 # Prune old backups (keep 7 daily, 4 weekly, 6 monthly)
-sudo -E borg prune \
+$SUDO_CMD borg prune \
     --list \
     --prefix auto- \
     --show-rc \
@@ -45,6 +136,6 @@ sudo -E borg prune \
     "$REPOSITORY"
 
 echo "Reclaiming space..."
-sudo -E time borg compact "$REPOSITORY"
+$SUDO_CMD time borg compact "$REPOSITORY"
 
-echo "Backup completed: $(date)" | sudo tee -a $LOG_FILE
+echo "Backup completed: $(date)" | $SUDO_CMD tee -a $LOG_FILE
