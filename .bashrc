@@ -410,6 +410,112 @@ alias aptr='apt remove'
 alias aptu='apt update'
 alias aptg='apt upgrade'
 
+# ------------------- System -------------------
+
+# memhogs [MIN_MB=50] [MIN_HOURS=1]
+# Your background process trees (no terminal attached), heaviest first.
+# A tree is a process sitting right under init/systemd plus all its descendants,
+# so a tiny daemon holding a big headless Chrome shows its real weight.
+#   WHERE    the systemd unit it lives in. A service was started on purpose;
+#            "terminal" means a shell launched it and it outlived that shell,
+#            so it is likely leftover (marked with <-).
+#   BIGGEST  the single process eating most of the tree, when it isn't the root
+#            (e.g. gnome-session is really just AppCenter's update service).
+# RSS counts shared memory once per process, so totals run slightly high.
+# Colors: red >= 500MB, yellow >= 200MB; green = service, yellow = terminal.
+memhogs() {
+    local min_mb=${1:-50} min_hours=${2:-1} roots
+    local red="" yellow="" green="" dim="" bold="" reset=""
+    if [ -t 1 ]; then   # colors only when printing to a terminal
+        red=$'\e[31m' yellow=$'\e[33m' green=$'\e[32m' dim=$'\e[2m' bold=$'\e[1m' reset=$'\e[0m'
+    fi
+    roots="1,$(pgrep -u "$USER" -x systemd | paste -sd,)"
+
+    printf "%s%7s %6s %-8s %-22s %-26s %s%s\n" "$bold" TOTAL AGE PID NAME WHERE BIGGEST "$reset"
+
+    # Each line goes out as "SIZE_KB<tab>text" so sort can order it, then the key is cut off.
+    ps -eo pid=,ppid=,user=,tty=,etimes=,rss=,args= | awk \
+        -v roots="$roots" -v me="$USER" \
+        -v min_kb=$((min_mb * 1024)) -v min_s=$((min_hours * 3600)) \
+        -v R="$red" -v Y="$yellow" -v G="$green" -v D="$dim" -v B="$bold" -v N="$reset" '
+
+    # Readable name from a command line: the npm package if it is one,
+    # "interpreter script" for node/python, else the binary name.
+    function name(cmd,   tok, base) {
+        if (match(cmd, /node_modules\/(@[^\/ ]+\/)?[^\/ ]+/))
+            return substr(cmd, RSTART + 13, RLENGTH - 13)
+        split(cmd, tok, " ")
+        base = tok[1]; sub(/.*\//, "", base)
+        if (base ~ /^[0-9.]+$/ && tok[1] ~ /claude/) return "claude"   # versioned binary
+        if (base ~ /^(node|python3?|bun|bash|sh)$/ && tok[2] != "") {
+            sub(/.*\//, "", tok[2])
+            return base " " tok[2]
+        }
+        return base
+    }
+
+    # KB -> "742MB" or "2.7GB", padded to 7 chars and colored by size
+    function size(kb,   s, c) {
+        s = kb >= 1048576 ? sprintf("%.1fGB", kb / 1048576) : sprintf("%dMB", kb / 1024)
+        c = kb >= 512000 ? R : kb >= 204800 ? Y : ""
+        return c sprintf("%7s", s) N
+    }
+
+    BEGIN { n = split(roots, r, ","); for (i = 1; i <= n; i++) is_root[r[i]] = 1 }
+
+    {
+        pid = $1
+        parent[pid] = $2; owner[pid] = $3; tty[pid] = $4; age[pid] = $5; rss[pid] = $6
+        cmd = $0; sub(/^ *([^ ]+ +){6}/, "", cmd); args[pid] = cmd
+    }
+
+    END {
+        # Charge every process to the top of its tree.
+        for (pid in parent) {
+            top = pid
+            while (!(parent[top] in is_root) && (parent[top] in parent)) top = parent[top]
+            if (!(parent[top] in is_root)) continue
+            total[top] += rss[pid]
+            if (rss[pid] > big_rss[top]) { big_rss[top] = rss[pid]; big[top] = pid }
+        }
+
+        for (top in total) {
+            if (owner[top] != me || tty[top] != "?") continue
+            if (age[top] < min_s || total[top] < min_kb) continue
+
+            # systemd unit, from the last part of /proc/PID/cgroup
+            unit = ""; f = "/proc/" top "/cgroup"
+            getline unit < f; close(f); sub(/.*\//, "", unit)
+
+            nm = name(args[top]); flag = ""; color = ""
+            if (unit ~ /\.service$/) {
+                where = unit; sub(/\.service$/, "", where); color = G
+            } else if (match(unit, /-[0-9]+\.scope$/)) {
+                where = "terminal"; color = Y
+                term_pid = substr(unit, RSTART + 1, RLENGTH - 7)
+                # the terminal itself and tmux are meant to be there
+                if (top != term_pid && nm != "tmux") flag = R "  <- leftover?" N
+            } else {
+                where = unit
+            }
+
+            biggest = ""
+            if (big[top] != top)
+                biggest = D name(args[big[top]]) " " int(big_rss[top] / 1024) "MB" N
+
+            sum += total[top]
+            if (flag) leftover += total[top]
+
+            printf "%d\t%s %5.1fh %-8s %-22s %s%-26s%s %s%s\n", total[top], size(total[top]),
+                age[top] / 3600, top, substr(nm, 1, 22), color, substr(where, 1, 26), N, biggest, flag
+        }
+
+        # key -1 sorts these after every process line
+        printf "-1\t%s\n", D "--------" N
+        printf "-1\t%s %sshown%s   %s %sleftover?%s\n", size(sum), B, N, size(leftover), R, N
+    }' | sort -t$'\t' -k1,1rn | cut -f2-
+}
+
 # ------------------- Git -------------------
 
 # Interesting git commands
