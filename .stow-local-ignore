@@ -13,3 +13,5 @@ node_modules
 package\.json
 package-lock\.json
 todo.*
+.mcp.json
+notes
