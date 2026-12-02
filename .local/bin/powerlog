@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# powerlog - log the laptop's power draw to find what the battery can sustain.
+#
+# Usage: powerlog [interval-seconds]        (default 0.5)
+#        sudo ~/.local/bin/powerlog [interval]   adds CPU package power (root-only)
+#
+# Each sample is fsynced, so after a sudden power cut the log still holds the
+# last readings before it. Logs go to ~/.local/state/powerlog/. Ctrl-C prints
+# the peaks seen.
+
+set -u
+
+interval=${1:-0.5}
+bat=/sys/class/power_supply/BAT0
+adp=/sys/class/power_supply/ADP0
+rapl=/sys/class/powercap/intel-rapl:0
+
+# Under sudo, still log into the invoking user's home.
+user=${SUDO_USER:-$USER}
+home=$(getent passwd "$user" | cut -d: -f6)
+dir=$home/.local/state/powerlog
+mkdir -p "$dir"
+log=$dir/$(date +%F-%H%M%S).csv
+[[ -n ${SUDO_USER:-} ]] && chown "$user": "$dir"
+
+coretemp=
+for h in /sys/class/hwmon/hwmon*; do
+	[[ $(<"$h/name") == coretemp ]] && coretemp=$h/temp1_input
+done
+
+can_rapl=0
+if [[ -r $rapl/energy_uj ]]; then
+	can_rapl=1
+	rapl_max=$(<"$rapl/max_energy_range_uj")
+	prev_e=$(<"$rapl/energy_uj")
+	prev_t=$EPOCHREALTIME
+else
+	echo "note: CPU power needs root (sudo ~/.local/bin/powerlog); logging without it" >&2
+fi
+
+# nvidia-smi is slow to start, so run it once in loop mode and read its latest line.
+gpu_tmp=$(mktemp)
+nvidia-smi --query-gpu=power.draw,clocks.gr,temperature.gpu,utilization.gpu \
+	--format=csv,noheader,nounits -lms "$(awk "BEGIN{print int($interval*1000)}")" \
+	>"$gpu_tmp" 2>/dev/null &
+gpu_pid=$!
+
+max_bat=0 max_cpu=0 max_gpu=0 min_volt=99 n=0
+((can_rapl)) || max_cpu=n/a
+
+summary() {
+	kill "$gpu_pid" 2>/dev/null
+	rm -f "$gpu_tmp"
+	[[ -n ${SUDO_USER:-} ]] && chown "$user": "$log"
+	printf '\n%d samples -> %s\n' "$n" "$log"
+	printf 'peak battery draw: %s W   peak CPU: %s W   peak GPU: %s W   lowest voltage: %s V\n' \
+		"$max_bat" "$max_cpu" "$max_gpu" "$min_volt"
+	exit 0
+}
+trap summary INT TERM
+
+echo "time,ac,bat_pct,bat_v,bat_w,cpu_w,cpu_c,gpu_w,gpu_mhz,gpu_c,gpu_util" >"$log"
+# Hand the log to the user now: after a power cut the Ctrl-C summary never runs.
+[[ -n ${SUDO_USER:-} ]] && chown "$user": "$log"
+printf '%-8s %3s %4s %6s %6s %6s %4s %6s %5s %4s %4s\n' \
+	time ac bat% volt batW cpuW cpuC gpuW MHz gpuC gpu%
+
+while :; do
+	sleep "$interval"
+	ts=$(printf '%(%T)T' -1)
+	ac=$(<"$adp/online")
+	pct=$(<"$bat/capacity")
+	volt=$(awk "BEGIN{printf \"%.2f\", $(<"$bat/voltage_now")/1e6}")
+	batw=$(awk "BEGIN{printf \"%.1f\", $(<"$bat/power_now")/1e6}")
+
+	cpuw=
+	if ((can_rapl)); then
+		e=$(<"$rapl/energy_uj") t=$EPOCHREALTIME
+		cpuw=$(awk -v e="$e" -v p="$prev_e" -v m="$rapl_max" -v t="$t" -v pt="$prev_t" \
+			'BEGIN{d=e-p; if(d<0)d+=m; printf "%.1f", d/1e6/(t-pt)}')
+		prev_e=$e prev_t=$t
+	fi
+	cpuc=
+	[[ -n $coretemp ]] && cpuc=$(($(<"$coretemp") / 1000))
+
+	IFS=', ' read -r gpuw gpumhz gpuc gpuu < <(tail -n1 "$gpu_tmp" 2>/dev/null)
+	[[ ${gpuw:-} =~ ^[0-9.]+$ ]] || gpuw=
+
+	echo "$ts,$ac,$pct,$volt,$batw,$cpuw,$cpuc,$gpuw,${gpumhz:-},${gpuc:-},${gpuu:-}" >>"$log"
+	sync "$log"
+	printf '%-8s %3s %4s %6s %6s %6s %4s %6s %5s %4s %4s\n' \
+		"$ts" "$ac" "$pct" "$volt" "$batw" "${cpuw:--}" "${cpuc:--}" "${gpuw:--}" \
+		"${gpumhz:--}" "${gpuc:--}" "${gpuu:--}"
+
+	((n++))
+	max_bat=$(awk "BEGIN{print ($batw>$max_bat)?$batw:$max_bat}")
+	min_volt=$(awk "BEGIN{print ($volt<$min_volt)?$volt:$min_volt}")
+	[[ -n $cpuw ]] && max_cpu=$(awk "BEGIN{print ($cpuw>$max_cpu)?$cpuw:$max_cpu}")
+	[[ -n $gpuw ]] && max_gpu=$(awk "BEGIN{print ($gpuw>$max_gpu)?$gpuw:$max_gpu}")
+done
