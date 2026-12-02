@@ -1,0 +1,10 @@
+[Unit]
+Description=Cap the NVIDIA GPU clock while on battery
+After=nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/battery-powercap
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Re-apply the battery GPU cap after waking: the charger may have changed while asleep.
+[ "$1" = post ] && /usr/local/sbin/battery-powercap
+exit 0

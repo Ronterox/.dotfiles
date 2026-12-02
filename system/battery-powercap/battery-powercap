@@ -1,0 +1,22 @@
+#!/bin/sh
+# battery-powercap - cap the NVIDIA GPU clock while the laptop runs on battery.
+#
+# On battery, the GPU's jump to full boost (~1900 MHz) draws a millisecond
+# current spike the battery can't deliver, and the laptop powers off at once.
+# Capped, the GPU can't make that jump. Under sustained load the 50 W battery
+# power limit holds it near 1060 MHz anyway, so the cap costs no sustained speed.
+# Measured 2026-12-02 with ~/.local/bin/powerlog and llama-bench:
+#   no cap -> power cut within 0.5 s of the GPU reaching 1905 MHz
+#   1200 / 1400 MHz -> survived full load, sustained clock 1058 MHz either way
+
+MAX_MHZ=1400
+
+# Without persistence mode the driver drops the clock lock whenever no program
+# holds the GPU open (e.g. at boot, before the desktop starts).
+nvidia-smi -pm 1 >/dev/null
+
+if [ "$(cat /sys/class/power_supply/ADP0/online)" = 0 ]; then
+	nvidia-smi -lgc 300,$MAX_MHZ >/dev/null && echo "on battery: GPU clock capped at $MAX_MHZ MHz"
+else
+	nvidia-smi -rgc >/dev/null && echo "on AC: GPU clock cap removed"
+fi
