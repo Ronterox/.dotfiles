@@ -910,10 +910,12 @@ _cc_remember() {
 }
 
 # _cc_plugins COMMAND - menu of aiplugs plugins for COMMAND; prints the picks comma-separated.
-# Remembers the last pick per directory and preselects it. Fails on esc.
+# Starts on the plugin last picked in this directory (like cc's agent menu); nothing is pre-checked.
+# Enter launches the checked rows, or the row under the cursor if none are; on "none" it launches none.
+# Fails on esc.
 _cc_plugins() {
     local state=${XDG_STATE_HOME:-$HOME/.local/state}/aiplugs/cc-last
-    local last name def out start="" i=1
+    local last name def out jump="" i=1
     local -a rows=()
     printf -v out '%s%-22s%s %s%s%s' "$CC_DARKGRAY" none "$CC_RESET" "$CC_GRAY" 'launch without MCP servers' "$CC_RESET"
     rows+=("$out"$'\t\t''launch without MCP servers')
@@ -922,16 +924,16 @@ _cc_plugins() {
         ((++i))
         printf -v out '%s%-22s%s %s%s%s' "$CC_GREEN" "$name" "$CC_RESET" "$CC_GRAY" "$def" "$CC_RESET"
         rows+=("$out"$'\t'"$name"$'\t'"$def")
-        [[ ,$last, == *,"$name",* ]] && start+="pos($i)+toggle+"
+        [[ -z $jump && ,$last, == *,"$name",* ]] && jump="load:pos($i)"
     done < <(aiplugs list)
 
-    # shellcheck disable=SC2016  # expanded by fzf's preview shell
+    # shellcheck disable=SC2016  # expanded by fzf's shell
     out=$(printf '%s\n' "${rows[@]}" | CC_CMD=$1 _cc_fzf --multi \
         --list-label=' mcp plugins ' --input-label=" $1 " --preview-label=' enter runs ' \
-        ${last:+--header "last used here: $last"} \
         --footer='tab toggle · ctrl-a all · enter launch · esc back' \
-        ${start:+--bind "load:${start}first"} \
+        ${jump:+--bind "$jump"} \
         --bind 'ctrl-a:toggle-all' \
+        --bind 'enter:transform:[[ -z {2} ]] && echo clear-selection+accept || echo accept' \
         --preview 'if [[ -n {2} ]]; then printf "${CC_BOLD}${CC_GREEN}◆ %s${CC_RESET}\n${CC_GRAY}%s${CC_RESET}\n\n" {2} {3}
                    else printf "${CC_GRAY}launch without MCP servers${CC_RESET}\n\n"; fi
                    a=(); for p in {+2}; do [[ -n $p ]] && a+=(-p "$p"); done
