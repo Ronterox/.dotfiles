@@ -845,8 +845,16 @@ sshproxy() {
 	autossh -L "$port:localhost:$port" "$user@$host" -N
 }
 
+# Terminal styles for cc's menus. _cc_fzf exports every CC_* variable so fzf's preview shells see them too.
+CC_RESET=$'\e[0m' CC_BOLD=$'\e[1m'
+CC_GRAY=$'\e[38;5;244m' CC_DARKGRAY=$'\e[38;5;240m'
+CC_GREEN=$'\e[38;5;114m' CC_RED=$'\e[38;5;203m' CC_ORANGE=$'\e[38;5;214m'
+CC_SKY=$'\e[38;5;75m' CC_SALMON=$'\e[38;5;209m' CC_TEAL=$'\e[38;5;80m'
+CC_PURPLE=$'\e[38;5;141m' CC_BLUE=$'\e[38;5;33m' CC_PINK=$'\e[38;5;176m'
+
 # fzf with the look shared by cc's menus (a tmux popup when inside tmux).
-_cc_fzf() {
+_cc_fzf() (
+    export "${!CC_@}"
     fzf --ansi --layout=reverse --style=full --info=inline-right \
         --height=90% --tmux=center,90%,80% --with-shell='bash -c' \
         --delimiter=$'\t' --with-nth=1 \
@@ -857,10 +865,11 @@ _cc_fzf() {
         --color='marker:#aad94c,spinner:#e6b450,info:#5c6773,border:#2d3640' \
         --color='label:#e6b450:bold,header:#f07178,footer:#5c6773' \
         "$@"
-}
+)
 
 # _cc_rows OUT GROUP COLOR "command  # description"...
 # Appends menu rows to array OUT: display, command, description, group, where-installed.
+# COLOR is one of the CC_* styles above.
 _cc_rows() {
     local -n _rows=$1
     local group=$2 color=$3 e cmd desc w where glyph tone
@@ -877,10 +886,12 @@ _cc_rows() {
             file) where=$(type -P "$w") ;;
             *) where=missing ;;
         esac
-        if [[ $where == missing ]]; then glyph=$'\e[38;5;240m○' tone=$'\e[38;5;240m'
-        else glyph=$'\e[38;5;'"$color"'m●' tone=""; fi
-        printf -v e '%s \e[38;5;%sm%-8s\e[0m %s%-46s\e[0m  \e[38;5;244m%s\e[0m' \
-            "$glyph" "$color" "$group" "$tone" "$cmd" "${desc/#-/}"
+        if [[ $where == missing ]]; then glyph="$CC_DARKGRAY○" tone=$CC_DARKGRAY
+        else glyph="$color●" tone=""; fi
+        printf -v e '%s %s%-8s%s %s%-46s%s  %s%s%s' "$glyph" \
+            "$color" "$group" "$CC_RESET" \
+            "$tone" "$cmd" "$CC_RESET" \
+            "$CC_GRAY" "${desc/#-/}" "$CC_RESET"
         _rows+=("$e"$'\t'"$cmd"$'\t'"$desc"$'\t'"$group"$'\t'"$where")
     done
 }
@@ -904,12 +915,12 @@ _cc_plugins() {
     local state=${XDG_STATE_HOME:-$HOME/.local/state}/aiplugs/cc-last
     local last name def out start="" i=1
     local -a rows=()
-    printf -v out '\e[38;5;240m%-22s\e[0m \e[38;5;244m%s\e[0m' none 'launch without MCP servers'
+    printf -v out '%s%-22s%s %s%s%s' "$CC_DARKGRAY" none "$CC_RESET" "$CC_GRAY" 'launch without MCP servers' "$CC_RESET"
     rows+=("$out"$'\t\t''launch without MCP servers')
     last=$(_cc_recall "$state")
     while IFS=$'\t' read -r name def; do
         ((++i))
-        printf -v out '\e[38;5;114m%-22s\e[0m \e[38;5;244m%s\e[0m' "$name" "$def"
+        printf -v out '%s%-22s%s %s%s%s' "$CC_GREEN" "$name" "$CC_RESET" "$CC_GRAY" "$def" "$CC_RESET"
         rows+=("$out"$'\t'"$name"$'\t'"$def")
         [[ ,$last, == *,"$name",* ]] && start+="pos($i)+toggle+"
     done < <(aiplugs list)
@@ -921,8 +932,8 @@ _cc_plugins() {
         --footer='tab toggle · ctrl-a all · enter launch · esc back' \
         ${start:+--bind "load:${start}first"} \
         --bind 'ctrl-a:toggle-all' \
-        --preview 'if [[ -n {2} ]]; then printf "\e[1;38;5;114m◆ %s\e[0m\n\e[38;5;244m%s\e[0m\n\n" {2} {3}
-                   else printf "\e[38;5;244mlaunch without MCP servers\e[0m\n\n"; fi
+        --preview 'if [[ -n {2} ]]; then printf "${CC_BOLD}${CC_GREEN}◆ %s${CC_RESET}\n${CC_GRAY}%s${CC_RESET}\n\n" {2} {3}
+                   else printf "${CC_GRAY}launch without MCP servers${CC_RESET}\n\n"; fi
                    a=(); for p in {+2}; do [[ -n $p ]] && a+=(-p "$p"); done
                    aiplugs -n "${a[@]}" -- $CC_CMD | sed "s/\x27 \x27/\x27\n  \x27/g"') || return 1
     out=$(cut -f2 <<< "$out" | grep -v '^$' | paste -sd, -)
@@ -986,25 +997,26 @@ cc() { # Claude code
         "deepseek-tui  # DeepSeek TUI" "kiro-cli  # Kiro CLI"
     )
 
-    _cc_rows rows industry 75 "${industry[@]}"
-    _cc_rows rows claude 209 "${claudecli[@]}"
-    _cc_rows rows opencode 80 "${occli[@]}"
-    _cc_rows rows kilo 141 "${kilocli[@]}"
-    _cc_rows rows deepseek 33 "${deepseek[@]}"
-    _cc_rows rows local 114 "${locallm[@]}"
-    _cc_rows rows extras 176 "${funny[@]}"
+    _cc_rows rows industry "$CC_SKY" "${industry[@]}"
+    _cc_rows rows claude "$CC_SALMON" "${claudecli[@]}"
+    _cc_rows rows opencode "$CC_TEAL" "${occli[@]}"
+    _cc_rows rows kilo "$CC_PURPLE" "${kilocli[@]}"
+    _cc_rows rows deepseek "$CC_BLUE" "${deepseek[@]}"
+    _cc_rows rows local "$CC_GREEN" "${locallm[@]}"
+    _cc_rows rows extras "$CC_PINK" "${funny[@]}"
 
     # shellcheck disable=SC2016  # expanded by fzf's preview shell
-    local preview='printf "\e[1m%s\e[0m\n\e[38;5;244m%s\e[0m\n\n" {2} {3}
-        printf "\e[38;5;244m%-10s\e[0m%s\n" group {4}
-        if [[ {5} == missing ]]; then printf "\e[38;5;244m%-10s\e[38;5;203m✗ not installed\e[0m\n" binary
-        else printf "\e[38;5;244m%-10s\e[0m%s\n" binary {5}; fi
+    local preview='label="${CC_GRAY}%-10s${CC_RESET}"
+        printf "${CC_BOLD}%s${CC_RESET}\n${CC_GRAY}%s${CC_RESET}\n\n" {2} {3}
+        printf "$label%s\n" group {4}
+        if [[ {5} == missing ]]; then printf "$label${CC_RED}✗ not installed${CC_RESET}\n" binary
+        else printf "$label%s\n" binary {5}; fi
         if f=$(aiplugs flavor {2}); then
-            printf "\e[38;5;244m%-10s\e[38;5;114m◆ yes, via aiplugs (%s)\e[0m\n" plugins "$f"
+            printf "$label${CC_GREEN}◆ yes, via aiplugs (%s)${CC_RESET}\n" plugins "$f"
             last=$(awk -F"\t" -v d="$PWD" "\$1 == d {v = \$2} END {print v}" "${XDG_STATE_HOME:-$HOME/.local/state}/aiplugs/cc-last" 2>/dev/null)
-            printf "\e[38;5;244m%-10s\e[0m%s\n" "last here" "${last:-none}"
-            printf "\n\e[38;5;244mavailable\e[0m\n"; aiplugs list | cut -f1 | sed "s/^/  \x1b[38;5;114m◆\x1b[0m /"
-        else printf "\e[38;5;244m%-10s\e[38;5;240mno MCP plugin support\e[0m\n" plugins; fi'
+            printf "$label%s\n" "last here" "${last:-none}"
+            printf "\n${CC_GRAY}available${CC_RESET}\n"; aiplugs list | cut -f1 | sed "s/^/  ${CC_GREEN}◆${CC_RESET} /"
+        else printf "$label${CC_DARKGRAY}no MCP plugin support${CC_RESET}\n" plugins; fi'
 
     # Start on the agent last launched here, else the newest launched anywhere.
     local agent_state=${XDG_STATE_HOME:-$HOME/.local/state}/aiplugs/cc-agent last_agent i
@@ -1042,9 +1054,9 @@ cc() { # Claude code
         launch=("${alias_words[@]}" "${launch[@]:1}")
     fi
 
-    printf '\e[1;38;5;214m▶\e[0m %s' "$cmd"
-    [[ -n $plugs ]] && printf '  \e[38;5;114m◆ %s\e[0m' "$plugs"
-    (($#)) && printf '  \e[38;5;244m%s\e[0m' "$*"
+    printf '%s▶%s %s' "$CC_BOLD$CC_ORANGE" "$CC_RESET" "$cmd"
+    [[ -n $plugs ]] && printf '  %s◆ %s%s' "$CC_GREEN" "$plugs" "$CC_RESET"
+    (($#)) && printf '  %s%s%s' "$CC_GRAY" "$*" "$CC_RESET"
     printf '\n'
     if [[ $(type -t "${launch[0]}") == function ]]; then
         "${launch[@]}" "$@"
