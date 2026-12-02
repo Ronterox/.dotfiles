@@ -2,10 +2,10 @@
 /**
  * gemini.ts — ask Gemini from the terminal using your Firefox Google session.
  *
- * Questions go straight to Gemini's web endpoints with the cookies of a
- * Chromium profile (~25 MB, no browser). Anything else, and any question the
- * web API fails on, runs in Playwright's headless Chromium, whose Google
- * cookies are imported from your Firefox.
+ * Questions, chat lists and transcripts go straight to Gemini's web
+ * endpoints with the cookies of a Chromium profile (~25 MB, no browser).
+ * Whatever the web API fails on runs in Playwright's headless Chromium, whose
+ * Google cookies are imported from your Firefox.
  *
  *   gemini.ts "Explain quicksort in two sentences"
  *   echo "summarize: ..." | gemini.ts -
@@ -165,8 +165,8 @@ Output:
                       override with GEMINI_RENDERER="cmd args")
       --chat-file F   After the call, write "id<TAB>title" of the chat to F
 
-Web API (questions go straight to Gemini's web endpoints, no browser; if that
-fails, the browser takes over, with a warning when Google changed the format):
+Web API (everything goes straight to Gemini's web endpoints, no browser; if
+that fails, the browser takes over, with a warning when Google changed the format):
       --browser       Skip the web API for this call and use the browser
 
 Background browser:
@@ -2539,20 +2539,6 @@ function apiBroken(): ApiState["lastFailure"] | null {
   return st.lastFailure && st.lastFailure.at > (st.lastOk ?? 0) ? st.lastFailure : null;
 }
 
-/** Chat the web API should continue ("" = a new one), or null when the
- *  request is one only the browser handles. */
-function apiTarget(opts: Options): string | null {
-  if (opts.browser || opts.headed || opts.reseed || !opts.question) return null;
-  if (opts.transcript || opts.list || opts.search || opts.last) return null;
-  if (!opts.session) return "";
-  const url = directSessionUrl(opts.session) ?? (() => {
-    const hit = matchSessionCache(opts.session!);
-    return hit ? `${ORIGIN}/app/${hit.id}` : null;
-  })();
-  const id = url?.match(/\/app\/([0-9a-z]+)/i)?.[1];
-  return id ? `c_${id}` : null;
-}
-
 type Printer = ReturnType<typeof makePrinter>;
 
 /** Gemini may have the question but its answer was lost: read it back,
@@ -2748,19 +2734,158 @@ function waitStatus(opts: Options) {
   };
 }
 
-/** Ask through the web API. Returns null when the browser should take over. */
+/** A chat reference the user gave that matches nothing (or too much):
+ *  their mistake, not the API's, so it is reported as is. */
+class ChatRefError extends Error {}
+
+/** Recent chats, pinned first as in the sidebar; refreshes the title cache. */
+async function apiChats(s: ApiSession, count = 50): Promise<{ sessions: Session[]; newest: Session | null }> {
+  const rows: { session: Session; ts: number }[] = [];
+  let answered = false;
+  for (const pinned of [1, 0]) {
+    const data = await apiBatch(s, "MaZiqc", [count, null, [pinned, null, 1]]);
+    if (data == null) continue;
+    answered = true;
+    const list = dig(data, 2);
+    if (list != null && !Array.isArray(list)) throw new ApiFail("format", "the chat list (MaZiqc) is no longer a list");
+    for (const c of list ?? []) {
+      const cid = dig(c, 0);
+      if (typeof cid !== "string" || !cid) continue;
+      const id = cid.replace(/^c_/, "");
+      if (rows.some((r) => r.session.id === id)) continue;
+      rows.push({ session: { id, title: String(dig(c, 1) ?? ""), url: `${ORIGIN}/app/${id}` }, ts: Number(dig(c, 5, 0) ?? 0) });
+    }
+  }
+  if (!answered) throw new ApiFail("format", "the chat list (MaZiqc) returned no data");
+  const sessions = rows.map((r) => r.session);
+  writeSessionCache(sessions);
+  const newest = rows.reduce<(typeof rows)[number] | null>((a, r) => (!a || r.ts > a.ts ? r : a), null);
+  return { sessions, newest: newest?.session ?? null };
+}
+
+/** The chat a request names (--session, --last), as an id; "" for a new chat. */
+async function apiResolveChat(s: ApiSession, opts: Options): Promise<string> {
+  if (opts.last) {
+    log(opts, "loading chat list");
+    const { newest } = await apiChats(s);
+    if (!newest) throw new ChatRefError("No recent chats found");
+    log(opts, `using last chat: ${newest.title} (${newest.id})`);
+    return newest.id;
+  }
+  const ref = opts.session;
+  if (!ref) return "";
+  if (/^https?:\/\//i.test(ref)) {
+    const id = ref.match(/\/app\/([0-9a-z]+)/i)?.[1];
+    if (!id) throw new ChatRefError(`Not a Gemini chat URL: ${ref}`);
+    return id;
+  }
+  if (/^[0-9a-f]{6,}$/i.test(ref)) {
+    if (ref.length >= 16) return ref;
+    const { sessions } = await apiChats(s); // a prefix: complete it
+    return sessions.find((c) => c.id.toLowerCase().startsWith(ref.toLowerCase()))?.id ?? ref;
+  }
+  const cached = matchSessionCache(ref);
+  if (cached) {
+    log(opts, `matched "${cached.title}" (${cached.id})`);
+    return cached.id;
+  }
+  log(opts, "loading chat list");
+  const { sessions } = await apiChats(s);
+  const needle = ref.toLowerCase();
+  const hits = sessions.filter((c) => c.title.toLowerCase().includes(needle));
+  if (!hits.length) throw new ChatRefError(`No recent chat matches "${ref}". Try: gemini.ts --search "${ref}"`);
+  if (hits.length > 1) {
+    process.stderr.write(`${warnLabel("warning")}: ${hits.length} chats match "${ref}":\n`);
+    printSessions(hits, { ...opts, json: false });
+    throw new ChatRefError("Be more specific, or pass the chat id");
+  }
+  log(opts, `matched "${hits[0].title}" (${hits[0].id})`);
+  return hits[0].id;
+}
+
+/** A whole conversation, oldest first. */
+async function apiTranscript(s: ApiSession, cid: string, view: (md: string) => string): Promise<Turn[]> {
+  const limit = 1000;
+  const raw = dig(await apiBatch(s, "hNvQHb", [cid, limit, null, 1, [1], [4], null, 1]), 0);
+  if (raw == null) throw new ApiFail("skip", `chat ${cid} was not found`);
+  if (!Array.isArray(raw)) throw new ApiFail("format", "the conversation (hNvQHb) is no longer a list of turns");
+  const turns: Turn[] = [];
+  for (const t of [...raw].reverse()) {
+    const asked = dig(t, 2, 0, 0);
+    if (typeof asked === "string") turns.push({ role: "user", text: asked });
+    const cand = dig(t, 3, 0, 0);
+    const answer = Array.isArray(cand) ? apiCleanText(cand) : "";
+    const pics = Array.isArray(cand) ? apiImages(cand).length : 0;
+    const marker = pics ? `[${pics} generated image${pics > 1 ? "s" : ""}; not downloaded in transcripts]` : "";
+    if (answer || marker) turns.push({ role: "model", text: [view(answer), marker].filter(Boolean).join("\n\n") });
+  }
+  if (raw.length && !turns.length) throw new ApiFail("format", "the conversation's turns carry no text at the expected positions");
+  if (raw.length >= limit) warn(`showing only the latest ${limit} turns`);
+  return turns;
+}
+
+/** Requests that need the browser itself. */
+const apiEligible = (opts: Options) => !(opts.browser || opts.headed || opts.reseed);
+
+/** Serve a request through the web API. Returns null when the browser should
+ *  take over. */
 async function runViaApi(opts: Options, t0: number): Promise<number | null> {
-  const target = apiTarget(opts);
-  if (target === null) return null;
-  const printer = makePrinter(opts);
+  if (!apiEligible(opts)) return null;
   const view = (md: string) => (opts.markdown ? md : markdownToPlain(md));
+  let printer: Printer | null = null;
   let streamed = false;
   let s: ApiSession | null = null;
   let answered = ""; // chat holding an answered question: never ask it again
+  const chatTitle = async (id: string, waitMs = 0) => {
+    const cached = readSessionCache().find((c) => c.id === id)?.title ?? "";
+    if (cached || !s) return cached;
+    const title = await apiChatTitle(s, `c_${id}`, waitMs).catch(() => "");
+    if (title) upsertSessionCache({ id, title, url: `${ORIGIN}/app/${id}` });
+    return title;
+  };
   try {
     apiFault("start");
     s = await apiInit(apiCookies(opts.profile));
     log(opts, `web API ready in ${Date.now() - t0}ms`);
+
+    if (opts.list || opts.search) {
+      log(opts, "loading chat list");
+      let { sessions } = await apiChats(s);
+      if (opts.search) {
+        const needle = opts.search.toLowerCase();
+        sessions = sessions.filter((c) => c.title.toLowerCase().includes(needle));
+        if (!sessions.length && !opts.json) warn(`no recent chat matches "${opts.search}"`);
+      }
+      writeApiState({ lastOk: Date.now() });
+      printSessions(sessions, opts);
+      log(opts, `done in ${Date.now() - t0}ms total (web API)`);
+      return 0;
+    }
+
+    const id = await apiResolveChat(s, opts);
+    const target = id ? `c_${id}` : "";
+
+    if (opts.transcript) {
+      log(opts, "reading transcript");
+      const turns = await apiTranscript(s, target, view);
+      writeApiState({ lastOk: Date.now() });
+      const code = printTranscript(turns, opts, `${ORIGIN}/app/${id}`);
+      if (opts.chatFile) writeChatFile(opts, { id, title: await chatTitle(id) });
+      log(opts, `transcript: ${turns.length} messages (web API)`);
+      return code;
+    }
+
+    if (!opts.question) {
+      // Session switch with no question: report where it points.
+      const url = id ? `${ORIGIN}/app/${id}` : NEW_CHAT_URL;
+      if (id) await apiLatestTurn(s, target); // fails (to the browser) for an unknown chat
+      if (opts.chatFile && id) writeChatFile(opts, { id, title: await chatTitle(id) });
+      if (opts.json) console.log(JSON.stringify({ url }, null, 2));
+      else console.log(url);
+      return 0;
+    }
+
+    printer = makePrinter(opts);
     const meta = target ? await apiLatestTurn(s, target) : [];
     if (target) log(opts, `continuing ${target}`);
     const generate = async (m: string[]) => {
@@ -2770,7 +2895,7 @@ async function runViaApi(opts: Options, t0: number): Promise<number | null> {
           wait.stop();
           if (!streamed) log(opts, `first text after ${Date.now() - t0}ms`);
           streamed = true;
-          printer.push(view(text));
+          printer!.push(view(text));
         }, (msg) => log(opts, msg), wait.thinking);
       } finally {
         wait.stop();
@@ -2789,14 +2914,9 @@ async function runViaApi(opts: Options, t0: number): Promise<number | null> {
     writeApiState({ lastOk: Date.now() });
     const saved = r.images.length ? await apiSaveImages(s, r, opts) : [];
 
-    const id = r.cid.replace(/^c_/, "");
-    const url = `${ORIGIN}/app/${id}`;
-    if (opts.chatFile && id) {
-      let title = readSessionCache().find((c) => c.id === id)?.title ?? "";
-      if (!title) title = await apiChatTitle(s, r.cid, target ? 0 : 3_000).catch(() => "");
-      if (title) upsertSessionCache({ id, title, url });
-      writeChatFile(opts, { id, title });
-    }
+    const newId = r.cid.replace(/^c_/, "");
+    const url = `${ORIGIN}/app/${newId}`;
+    if (opts.chatFile && newId) writeChatFile(opts, { id: newId, title: await chatTitle(newId, target ? 0 : 3_000) });
     if (opts.json) {
       const answer = view(r.answer);
       console.log(JSON.stringify({ ok: !r.error, question: opts.question, answer, error: r.error, ms: Date.now() - t0, chars: answer.length, url, images: saved, via: "api" }, null, 2));
@@ -2808,27 +2928,28 @@ async function runViaApi(opts: Options, t0: number): Promise<number | null> {
     }
     return 0;
   } catch (err: any) {
+    if (err instanceof ChatRefError) throw err;
     // Anything unexpected (a TypeError on a changed shape, say) counts as format.
     const f = err instanceof ApiFail ? err : new ApiFail("format", `unexpected error: ${err?.message ?? err}`);
     const sentTo = f.sentTo || answered;
-    printer.cancel();
+    printer?.cancel();
     if (f.kind === "auth") {
       log(opts, `web API: ${f.message}; the browser will refresh the session`);
     } else if (f.kind === "skip") {
       log(opts, `web API: ${f.message}; using the browser`);
     } else if (f.kind === "net") {
-      warn(`web API unavailable (${f.message})${sentTo ? "" : "; using the browser"}`);
+      warn(`web API request failed (${f.message})${sentTo ? "" : "; using the browser"}`);
     } else {
       writeApiState({ lastFailure: { at: Date.now(), reason: f.message } });
       warn(
         `Gemini's web API no longer matches this client: ${f.message}.\n` +
           `  To fix it, update the "Web API" section of ${Bun.main}\n` +
           `  from ${API_REFERENCE}. Until then, --browser skips the web API.` +
-          (sentTo ? "" : `\n  Using the browser for this question (slower, ~500 MB).`)
+          (sentTo ? "" : `\n  Using the browser for this call (slower, ~500 MB).`)
       );
     }
-    if (sentTo) return recoverAnswer(opts, t0, s, sentTo, printer, view);
-    printer.endLine();
+    if (sentTo) return recoverAnswer(opts, t0, s, sentTo, printer ?? makePrinter(opts), view);
+    printer?.endLine();
     return null;
   }
 }
