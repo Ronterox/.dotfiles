@@ -1,0 +1,523 @@
+#!/usr/bin/env -S python3 -I
+"""tui - drive a terminal program in a throwaway tmux session, for tests.
+
+Sessions run on a private tmux server (socket "tui"), so they never show up
+in your own tmux.  A run is a list of steps, done left to right; output steps
+say when to print and what.
+
+  tui start NAME [opts] -- CMD...   start CMD (replaces a live NAME), print its first screen
+      -x COLS -y ROWS    size (default 120x40)
+      -C DIR             working directory
+      -e K=V             environment variable (repeatable; your own environment is passed too)
+      --iso              fresh XDG_{CONFIG,DATA,STATE,CACHE}_HOME under the session's dir
+      --home             --iso, and a fresh HOME too (bash -i then skips your .bashrc)
+      --tmux             keep $TMUX set inside (default: unset, so fzf --tmux etc. stay inline)
+      -t SECS            how long to wait for the first screen (default 10)
+      -q                 print nothing
+    One CMD word runs through sh -c, so 'a | b' works; several are run as is.
+
+  tui NAME [-t SECS] [-f FILE|-] STEP...   steps from FILE (- = stdin) run before argv ones
+  tui ls | tui pid NAME | tui kill NAME... | tui kill --all (every session, other agents' too)
+
+Steps
+  Enter Down C-c M-x F5 ...   a tmux key; Down*3 repeats it
+  =text                       literal text (=:wq types ":wq", == types "=")
+  @w REGEX                    wait until the screen matches REGEX
+  @i                          wait until the screen is idle (unchanged for $TUI_IDLE s, default 0.3)
+  @x                          wait for the program to exit; tui then exits with its status
+  @s SECS                     sleep (last resort)
+  @t SECS                     timeout for the following waits (default 5)
+  @d                          rows changed since the last output, as "row│text"
+  @D                          the same with old rows too: "-row│old" "+row│new"
+  @p [A-B]                    the screen (trimmed), or rows A-B numbered (3-10, 5-, -4 = last 4 with text)
+  @g REGEX                    the numbered rows that match REGEX
+  @a                          the next output keeps colours (ANSI)
+
+Every output step first waits for an idle screen.  Idle means unchanged for
+0.3 s: a program slower than that to react needs @w.  A run without an output
+step ends with @d.  In -f files, lines starting with # are comments.
+
+Exit status: 0 ok, 1 a wait failed (the screen is printed), 2 usage error
+(nothing was sent), 3 the program is gone (exited before a key, or its session
+vanished).  After @x, the program's own status (128+N if killed by signal N).
+"""
+import os, re, shlex, shutil, signal, subprocess, sys, tempfile, time
+
+SOCK = os.environ.get("TUI_SOCKET", "tui")
+IDLE = float(os.environ.get("TUI_IDLE", "0.3"))
+BLANK_IDLE = 1.0  # a screen that stays blank this long counts as drawn
+POLL = 0.05
+CONF = """set -g remain-on-exit on
+set -g remain-on-exit-format ''
+set -g status off
+set -g history-limit 5000
+set -sg escape-time 10
+set -g default-terminal tmux-256color
+"""
+RESERVED = {"start", "ls", "kill", "pid", "help"}
+NAME_RE = re.compile(r"[A-Za-z0-9_][\w-]*")
+OUTS = {"@d", "@D", "@p", "@g"}
+
+
+def die(msg, code=2):
+    print(f"tui: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def state_dir():
+    if os.environ.get("TUI_DIR"):
+        return os.environ["TUI_DIR"]
+    rt = os.environ.get("XDG_RUNTIME_DIR")
+    if rt and os.path.isdir(rt):
+        return os.path.join(rt, "tui")
+    return os.path.join(tempfile.gettempdir(), f"tui-{os.getuid()}")
+
+
+DIR = state_dir()
+CONF_PATH = os.path.join(DIR, "tmux.conf")
+
+
+def ensure_dir():
+    os.makedirs(DIR, mode=0o700, exist_ok=True)
+    st = os.stat(DIR)
+    if st.st_uid != os.getuid():
+        die(f"{DIR} belongs to another user; refusing to use it")
+    if st.st_mode & 0o077:
+        os.chmod(DIR, 0o700)
+    try:
+        with open(CONF_PATH) as f:
+            same = f.read() == CONF
+    except FileNotFoundError:
+        same = False
+    if not same:
+        with open(CONF_PATH, "w") as f:
+            f.write(CONF)
+
+
+def tmux(*args, check=True):
+    ensure_dir()
+    r = subprocess.run(["tmux", "-L", SOCK, "-f", CONF_PATH, *args], capture_output=True, text=True)
+    if check and r.returncode:
+        err = r.stderr.strip() or f"tmux {args[0]} failed"
+        die(err, 3 if "can't find" in err else 2)
+    return r
+
+
+def valid_name(name):
+    return name not in RESERVED and NAME_RE.fullmatch(name)
+
+
+def target(name):
+    return f"={name}:"
+
+
+def exists(name):
+    return tmux("has-session", "-t", f"={name}", check=False).returncode == 0
+
+
+def dead(name):
+    """None while running, else (exit code, label).  A vanished session exits 3."""
+    out = tmux("display", "-p", "-t", target(name), "#{pane_dead}|#{pane_dead_status}|#{pane_dead_signal}",
+               check=False).stdout.strip()
+    if not out:
+        die(f"session {name!r} is gone", 3)
+    flag, status, sig = (out.split("|") + ["", ""])[:3]
+    if flag != "1":
+        return None
+    if status.lstrip("-").isdigit():
+        return int(status), f"[exited {status}]"
+    if sig.isdigit():
+        return 128 + int(sig), f"[killed by signal {sig}]"
+    return 255, "[exited ?]"
+
+
+def capture(name, ansi=False):
+    args = ["capture-pane", "-p", "-t", target(name)] + (["-e"] if ansi else [])
+    rows = tmux(*args).stdout.split("\n")
+    if rows and rows[-1] == "":
+        rows.pop()
+    return [r.rstrip() for r in rows]
+
+
+def screen(rows):
+    """Print rows with trailing blank rows dropped and runs of blank rows squeezed to one."""
+    while rows and not rows[-1]:
+        rows = rows[:-1]
+    out, blank = [], False
+    for r in rows:
+        if r or not blank:
+            out.append(r)
+        blank = not r
+    print("\n".join(out))
+
+
+# ------------------------------------------------------------------ parsing
+def number(s, what):
+    try:
+        v = float(s)
+    except ValueError:
+        die(f"{what} needs a number, got {s!r}")
+    if v < 0:
+        die(f"{what} needs a number >= 0, got {s!r}")
+    return v
+
+
+def regex(s, what):
+    try:
+        return re.compile(s, re.M)
+    except re.error as e:
+        die(f"{what}: bad regex {s!r}: {e}")
+
+
+def parse(tokens):
+    """Tokens -> [(op, arg)], checked before anything is sent."""
+    ops, i = [], 0
+    while i < len(tokens):
+        s = tokens[i]
+        i += 1
+
+        def arg(what):
+            nonlocal i
+            if i >= len(tokens):
+                die(f"{s} needs {what}")
+            i += 1
+            return tokens[i - 1]
+
+        if s in ("@w", "@g"):
+            p = arg("a regex")
+            ops.append((s, (p, regex(p, s))))
+        elif s in ("@s", "@t"):
+            ops.append((s, number(arg("seconds"), s)))
+        elif s == "@p":
+            rng = None
+            if i < len(tokens) and (m := re.fullmatch(r"(\d*)-(\d*)", tokens[i])) and tokens[i] != "-":
+                a, b = m.groups()
+                if (not a and int(b) < 1) or (a and int(a) < 1) or (a and b and int(b) < int(a)):
+                    die(f"@p: bad row range {tokens[i]!r}")
+                rng = (int(a) if a else None, int(b) if b else None)
+                i += 1
+            ops.append((s, rng))
+        elif s in ("@i", "@x", "@a", "@d", "@D"):
+            ops.append((s, None))
+        elif s.startswith("@"):
+            die(f"unknown step {s}")
+        elif s.startswith("="):
+            ops.append(("text", s[1:]))
+        elif s:
+            m = re.fullmatch(r"(.+)\*(\d+)", s)
+            key, n = (m.group(1), int(m.group(2))) if m else (s, 1)
+            if n < 1:
+                die(f"bad repeat in {s!r}")
+            ops.append(("key", (key, n)))
+    if not any(op in OUTS for op, _ in ops):
+        ops.append(("@d", None))
+    return ops
+
+
+def read_steps(src):
+    if src == "-":
+        if sys.stdin.isatty():
+            die("-f - reads steps from stdin, but stdin is a terminal")
+        text = sys.stdin.read()
+    else:
+        try:
+            with open(src) as f:
+                text = f.read()
+        except OSError as e:
+            die(f"-f {src}: {e.strerror}")
+    text = "\n".join(l for l in text.split("\n") if not l.lstrip().startswith("#"))
+    try:
+        return shlex.split(text)
+    except ValueError as e:
+        die(f"-f {src}: {e}")
+
+
+# ------------------------------------------------------------------ a run
+class Run:
+    def __init__(self, name, timeout=5.0):
+        self.name = name
+        self.timeout = timeout
+        self.ansi = False
+        self.state = os.path.join(DIR, name, "last")
+        self.multi = False
+        self.exit_shown = False
+
+    # waits
+    def idle(self, need_text=False, timeout=None):
+        """Wait until the screen stops changing; True if it did before the timeout."""
+        end = time.monotonic() + (self.timeout if timeout is None else timeout)
+        prev, since = None, time.monotonic()
+        while True:
+            cur = capture(self.name)
+            now = time.monotonic()
+            if cur != prev:
+                prev, since = cur, now
+            else:
+                quiet = now - since
+                if quiet >= IDLE and (not need_text or any(cur) or quiet >= BLANK_IDLE):
+                    return True
+            if dead(self.name):
+                return True
+            if now >= end:
+                return False
+            time.sleep(POLL)
+
+    def wait_re(self, rx):
+        end = time.monotonic() + self.timeout
+        while True:
+            if rx.search("\n".join(capture(self.name))):
+                return True
+            if dead(self.name):  # it may have printed the match on its way out
+                return bool(rx.search("\n".join(capture(self.name))))
+            if time.monotonic() >= end:
+                return False
+            time.sleep(POLL)
+
+    def wait_exit(self):
+        end = time.monotonic() + self.timeout
+        while not (d := dead(self.name)):
+            if time.monotonic() >= end:
+                return None
+            time.sleep(POLL)
+        return d
+
+    def fail(self, msg):
+        print(f"FAILED {msg}; screen:")
+        screen(capture(self.name))
+        sys.exit(1)
+
+    # output
+    def last(self):
+        try:
+            with open(self.state) as f:
+                return f.read().split("\n")
+        except FileNotFoundError:
+            return []
+
+    def save(self, rows):
+        os.makedirs(os.path.dirname(self.state), mode=0o700, exist_ok=True)
+        with open(self.state, "w") as f:
+            f.write("\n".join(rows))
+
+    def emit(self, kind, arg=None, settle=True):
+        if settle and not self.idle():
+            print(f"(screen still changing after {self.timeout:g}s)")
+        plain = capture(self.name)
+        shown = capture(self.name, ansi=True) if self.ansi else plain
+        self.ansi = False
+        if self.multi:
+            label = arg[0] if kind == "@g" else (f"{arg[0] or ''}-{arg[1] or ''}" if arg else "")
+            print(f"── {kind}{' ' + label if label else ''}")
+        old = self.last()
+        n = len(plain)
+        w = len(str(n))
+        num = lambda i, s, m="": f"{m}{i + 1:>{w}}│{s}"
+        if kind in ("@d", "@D"):
+            rows = max(len(old), n)
+            pad = lambda r: r + [""] * (rows - len(r))
+            o, p, s = pad(old), pad(plain), pad(shown)
+            changed = [i for i in range(rows) if o[i] != p[i]]
+            if not old or (kind == "@d" and len(changed) > rows / 2):
+                screen(shown)  # mostly new: the plain screen is cheaper than a diff
+            elif not changed:
+                print("(no change)")
+            else:
+                for i in changed:
+                    if kind == "@D":
+                        print(num(i, o[i], "-"))
+                        print(num(i, s[i], "+"))
+                    else:
+                        print(num(i, s[i]))
+        elif kind == "@p" and arg:
+            a, b = arg
+            if a is None:  # -k: the last k rows with text
+                filled = [i for i, r in enumerate(plain) if r]
+                lo, hi = (filled[-b] if len(filled) >= b else filled[0], filled[-1] + 1) if filled else (0, 0)
+            else:
+                lo, hi = a - 1, min(b or n, n)
+            for i in range(lo, hi):
+                print(num(i, shown[i]))
+        elif kind == "@p":
+            screen(shown)
+        elif kind == "@g":
+            for i, r in enumerate(plain):
+                if arg[1].search(r):
+                    print(num(i, shown[i]))
+        d = dead(self.name)
+        if d and not self.exit_shown:
+            print(d[1])
+            self.exit_shown = True
+        self.save(plain)
+
+    def run(self, ops):
+        self.multi = sum(op in OUTS for op, _ in ops) > 1
+        exit_code = 0
+        for k, (op, arg) in enumerate(ops):
+            if op == "@w":
+                if not self.wait_re(arg[1]):
+                    d = dead(self.name)
+                    self.fail(f"@w {arg[0]} ({d[1] if d else f'timeout {self.timeout:g}s'})")
+            elif op == "@i":
+                if not self.idle():
+                    print(f"(screen still changing after {self.timeout:g}s)")
+            elif op == "@x":
+                d = self.wait_exit()
+                if not d:
+                    self.fail(f"@x (still running after {self.timeout:g}s)")
+                exit_code = d[0]
+                if not any(o in OUTS for o, _ in ops[k + 1:]):
+                    print(d[1])  # else the next output step prints it
+                    self.exit_shown = True
+            elif op == "@s":
+                time.sleep(arg)
+            elif op == "@t":
+                self.timeout = arg
+            elif op == "@a":
+                self.ansi = True
+            elif op in OUTS:
+                self.emit(op, arg)
+            else:
+                d = dead(self.name)
+                if d:
+                    print(f"{d[1]} before step {k + 1}; screen:")
+                    screen(capture(self.name))
+                    sys.exit(3)
+                if op == "text":
+                    tmux("send-keys", "-t", target(self.name), "-l", "--", arg)
+                else:
+                    tmux("send-keys", "-t", target(self.name), "-N", str(arg[1]), "--", arg[0])
+        return exit_code
+
+
+# ------------------------------------------------------------------ commands
+def start(argv):
+    if not argv:
+        die("start needs a NAME")
+    name, argv = argv[0], argv[1:]
+    if not valid_name(name):
+        die(f"bad session name {name!r} (letters, digits, - and _, not starting with -)")
+    x, y, cwd, env, iso, home, keep_tmux, timeout, quiet = "120", "40", None, [], False, False, False, 10.0, False
+    while argv and argv[0] != "--":
+        o = argv.pop(0)
+        take = lambda: argv.pop(0) if argv else die(f"{o} needs a value")
+        if o == "-x": x = str(int(number(take(), o)))
+        elif o == "-y": y = str(int(number(take(), o)))
+        elif o == "-C": cwd = take()
+        elif o == "-e":
+            e = take()
+            if "=" not in e:
+                die(f"-e needs K=V, got {e!r}")
+            env.append(e)
+        elif o == "-t": timeout = number(take(), o)
+        elif o == "--iso": iso = True
+        elif o == "--home": iso = home = True
+        elif o == "--tmux": keep_tmux = True
+        elif o == "-q": quiet = True
+        else: die(f"unknown start option {o} (did you forget -- before the command?)")
+    if len(argv) < 2:
+        die("start needs -- CMD")
+    cmd = argv[1:]
+    if exists(name):
+        tmux("kill-session", "-t", f"={name}")
+    base = os.path.join(DIR, name)
+    shutil.rmtree(base, ignore_errors=True)
+    os.makedirs(base, mode=0o700)
+    if iso:
+        root = os.path.join(base, "home" if home else "xdg")
+        for k, d in {"XDG_CONFIG_HOME": ".config", "XDG_DATA_HOME": ".local/share",
+                     "XDG_STATE_HOME": ".local/state", "XDG_CACHE_HOME": ".cache"}.items():
+            os.makedirs(os.path.join(root, d), exist_ok=True)
+            env.append(f"{k}={os.path.join(root, d)}")
+        if home:
+            env.append(f"HOME={root}")
+    if len(cmd) == 1:
+        cmd = ["sh", "-c", cmd[0]]
+    # tmux builds a session's environment from the server's, which is frozen at
+    # server start: pass the caller's own environment, then the -e overrides.
+    mine = [f"{k}={v}" for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")]
+    args = ["new-session", "-d", "-s", name, "-x", x, "-y", y]
+    if cwd:
+        args += ["-c", cwd]
+    for e in mine + env:
+        args += ["-e", e]
+    wrap = [] if keep_tmux else ["env", "-u", "TMUX", "-u", "TMUX_PANE"]
+    # source-file in the same command queue: a server started earlier with an
+    # older config still gets remain-on-exit before this program can exit.
+    tmux("source-file", CONF_PATH, ";", *args, "--", *wrap, *cmd)
+    r = Run(name, timeout)
+    settled = r.idle(need_text=True)
+    if quiet:
+        r.save(capture(name))
+        return 0
+    if not settled:
+        print(f"(no settled screen after {timeout:g}s)")
+    r.emit("@p", settle=False)
+    d = dead(name)
+    return d[0] if d else 0
+
+
+def steps_cmd(name, argv):
+    if not valid_name(name):
+        die(f"unknown command or bad session name {name!r} (tui -h)")
+    timeout, tokens = 5.0, []
+    while argv and argv[0] in ("-t", "-f"):
+        o = argv.pop(0)
+        if not argv:
+            die(f"{o} needs a value")
+        v = argv.pop(0)
+        if o == "-t":
+            timeout = number(v, "-t")
+        else:
+            tokens += read_steps(v)
+    ops = parse(tokens + argv)
+    if not exists(name):
+        die(f"no session {name!r} (tui start {name} -- CMD)", 3)
+    return Run(name, timeout).run(ops)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "start":
+        return start(rest)
+    if cmd == "ls":
+        r = tmux("list-panes", "-a", "-F",
+                 "#{session_name}\t#{pane_dead}\t#{pane_dead_status}\t#{pane_dead_signal}\t#{pane_pid}\t#{pane_start_command}",
+                 check=False)
+        rows = [l.split("\t", 5) for l in r.stdout.splitlines() if l.count("\t") >= 5]
+        for s, flag, status, sig, pid, command in rows:
+            state = "running" if flag != "1" else (f"exited {status}" if status else f"signal {sig}")
+            print(f"{s}\t{state}\t{pid}\t{command}")
+        if not rows:
+            print("(no sessions)")
+        return 0
+    if cmd == "pid":
+        if not rest or not valid_name(rest[0]) or not exists(rest[0]):
+            die("pid needs a live session NAME")
+        print(tmux("display", "-p", "-t", target(rest[0]), "#{pane_pid}").stdout.strip())
+        return 0
+    if cmd == "kill":
+        if rest == ["--all"]:
+            tmux("kill-server", check=False)
+            shutil.rmtree(DIR, ignore_errors=True)
+            return 0
+        if not rest:
+            die("kill needs NAME... or --all")
+        for n in rest:
+            if not valid_name(n):
+                die(f"bad session name {n!r}")
+        for n in rest:
+            tmux("kill-session", "-t", f"={n}", check=False)
+            shutil.rmtree(os.path.join(DIR, n), ignore_errors=True)
+        return 0
+    return steps_cmd(cmd, rest)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)
