@@ -167,14 +167,18 @@ __z_cd() {
 
 # Candidates, one per line as "SOURCE<TAB>DISTANCE<TAB>PATH": SOURCE 0 is local
 # (DISTANCE = levels away from $PWD), 1 is the zoxide database (DISTANCE =
-# -score). Prints matching paths best first. How well the last keyword matches
-# the directory name beats everything else, case-sensitive before not:
-#   exact name, name prefix, name substring, then (database only) anywhere in
-#   the path. Then local before database, then nearer / higher score, then the
-#   shorter name. Earlier keywords must appear in the path, in order.
+# -score). Rank by exact name, prefix, substring, then a database path match.
+# In directory searches, a case-sensitive prefix in an immediate child beats
+# a case-insensitive exact match farther away. Break ties by source, distance
+# or score, then name length. Earlier keywords must appear in the path in order.
 __z_rank() {
-    awk -F '\t' -v kws="$*" -v pwd="$PWD" '
-        BEGIN { n = split(kws, kw, " "); key = kw[n]; lkey = tolower(key) }
+    local search_root="$1"
+    shift
+    Z_SEARCH_ROOT="$search_root" awk -F '\t' -v kws="$*" '
+        BEGIN {
+            root = ENVIRON["Z_SEARCH_ROOT"]; pwd = ENVIRON["PWD"]
+            n = split(kws, kw, " "); key = kw[n]; lkey = tolower(key)
+        }
         {
             src = $1; dist = $2; path = $3
             sub(/\/+$/, "", path)
@@ -187,13 +191,16 @@ __z_rank() {
                 if (!j) next
                 pos += j + length(kw[i]) - 1
             }
+            child = root != "" && path == (root == "/" ? "/" : root "/") base
             if (base == key) t = 0
-            else if (lbase == lkey) t = 1
-            else if (index(base, key) == 1) t = 2
-            else if (index(lbase, lkey) == 1) t = 3
-            else if (index(base, key)) t = 4
-            else if (index(lbase, lkey)) t = 5
-            else if (src == 1 && index(substr(lpath, pos), lkey)) t = 6
+            else if (lbase == lkey && (child || (src == 0 && dist == 1))) t = 1
+            else if (child && index(base, key) == 1) t = 2
+            else if (lbase == lkey) t = 3
+            else if (index(base, key) == 1) t = 4
+            else if (index(lbase, lkey) == 1) t = 5
+            else if (index(base, key)) t = 6
+            else if (index(lbase, lkey)) t = 7
+            else if (src == 1 && index(substr(lpath, pos), lkey)) t = 8
             else next
             printf "%d\t%d\t%s\t%d\t%s\n", t, src, dist, length(base), path
         }' | sort -t $'\t' -k1,1n -k2,2n -k3,3g -k4,4n | cut -f5-
@@ -234,7 +241,7 @@ __z_search_home() {
         __z_say "searching ~ for files and folders, $([ -n "$depth" ] && echo "$depth levels deep" || echo everywhere)…"
         hit=$(fdfind -I -H -i -F ${depth:+--max-depth "$depth"} -- "${*: -1}" ~ 2>/dev/null |
             awk -v home="$HOME" '{ p = $0; sub(/\/+$/, "", p); d = gsub(/\//, "/", p) - gsub(/\//, "/", home); print "0\t" d "\t" p }' |
-            __z_rank "$@" | head -1)
+            __z_rank '' "$@" | head -1)
         [ -n "$hit" ] && { echo "$hit"; return; }
     done
 }
@@ -281,12 +288,12 @@ __z() {
         if [ -n "$search_root" ]; then
             while IFS= read -r dir; do
                 [ -d "$dir" ] && { _zoxide_result="$dir"; break; }
-            done < <(__z_local_candidates "$search_root" "${*: -1}" | __z_rank "$@")
+            done < <(__z_local_candidates "$search_root" "${*: -1}" | __z_rank "$search_root" "$@")
         fi
         if [ -z "$_zoxide_result" ]; then
             while IFS= read -r dir; do
                 [ -d "$dir" ] && { _zoxide_result="$dir"; break; }
-            done < <(__z_candidates "$@" | __z_rank "$@")
+            done < <(__z_candidates "$@" | __z_rank "$PWD" "$@")
         fi
         if [ -z "$_zoxide_result" ]; then
             __z_say "nothing nearby or in history, trying a fuzzy match on history…"
@@ -1067,9 +1074,18 @@ cc() { # Claude code
     fi
 }
 
-ccr() {
-	:
-}
+ccr() (
+	_cc_fzf() {
+		awk -F '\t' -v agent="$last_agent" '
+		NR == 1 || $2 == agent { row = $0; where = $5 }
+	END {
+		if (!NR || where == "missing") exit 1
+			print row
+		}'
+	}
+
+	AIPLUGS=$(_cc_recall "${XDG_STATE_HOME:-$HOME/.local/state}/aiplugs/cc-last") cc "$@"
+)
 
 # opencode() {
 #     local cfg plg tmp plugins
