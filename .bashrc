@@ -1067,7 +1067,9 @@ cc() { # Claude code
     fi
 }
 
-ccr() { echo ; }
+ccr() {
+	:
+}
 
 # opencode() {
 #     local cfg plg tmp plugins
