@@ -7,3 +7,8 @@ No questions asked mode as well
 For pi, but be able to stop it
 ctrl+c (without the press)
 enter (without the press)
+
+
+ccr
+
+cc last used plugin
