@@ -2432,7 +2432,8 @@ async function apiGenerate(
         1050: ["format", "the model selection is inconsistent"],
         1052: ["format", "the model header is invalid"],
       };
-      const [kind, what] = known[errorCode] ?? ["format", "an unknown error"];
+      // An unlisted code is still a well-formed reply: Gemini failed, the client did not.
+      const [kind, what] = known[errorCode] ?? ["net", "an error code this client does not know"];
       throw new ApiFail(kind, `Gemini returned error ${errorCode} (${what})`);
     }
     if (!frames) throw new ApiFail("format", "the answer stream had no readable frames");
