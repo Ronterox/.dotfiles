@@ -34,7 +34,7 @@
  */
 
 import { Database } from "bun:sqlite";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, chmodSync, rmSync, openSync, writeSync, closeSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, chmodSync, rmSync, openSync, writeSync, closeSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { createDecipheriv, createHash, pbkdf2Sync, randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -2126,6 +2126,15 @@ function apiCookies(profile: string): ApiJar {
   return jar;
 }
 
+/** The Cookie header a browser would send to `host`: ".google.com" cookies go
+ *  to every Google host, host-only ones ("gemini.google.com") only there.
+ *  Extra cookies are not harmless: lh3.google.com hands out image links that
+ *  fail when it also gets Gemini's host-only cookies. */
+function apiCookieHeader(jar: ApiJar, host: string): string {
+  const matches = (c: ApiCookie) => (c.host.startsWith(".") ? host === c.host.slice(1) || host.endsWith(c.host) : host === c.host);
+  return [...jar.values()].filter(matches).map((c) => `${c.name}=${c.value}`).join("; ");
+}
+
 /** Keep cookie updates from responses, in memory only: the browser owns the
  *  session on disk, and rotating it here would sign the browser out. */
 function apiAbsorbCookies(jar: ApiJar, res: Response): void {
@@ -2150,7 +2159,7 @@ async function apiFetch(jar: ApiJar, url: string, init: RequestInit, timeoutMs: 
   try {
     res = await fetch(url, {
       ...init,
-      headers: { ...API_HEADERS, ...(init.headers as any), Cookie: [...jar.values()].map((c) => `${c.name}=${c.value}`).join("; ") },
+      headers: { ...API_HEADERS, ...(init.headers as any), Cookie: apiCookieHeader(jar, new URL(url).hostname) },
       redirect: "manual",
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -2235,6 +2244,32 @@ const dig = (o: any, ...path: number[]): any => {
   return o;
 };
 
+/** Field n of a JSPB array: at index n, or, for sparse high fields, under
+ *  key n+1 of the object in the array's last slot. */
+function jspbField(container: any, n: number): any {
+  if (!Array.isArray(container) || !container.length) return undefined;
+  const v = container[n];
+  // An empty slot ([] or null) may mean the value sits in the sparse bundle.
+  if (v != null && !(Array.isArray(v) && !v.length) && !(typeof v === "object" && !Array.isArray(v))) return v;
+  const last = container[container.length - 1];
+  return last && typeof last === "object" && !Array.isArray(last) ? last[String(n + 1)] : undefined;
+}
+
+type ApiImage = { url: string; id: string; alt: string };
+
+/** Images Gemini generated for an answer candidate (rich content field 7). */
+function apiImages(candidate: any): ApiImage[] {
+  const list = dig(jspbField(dig(candidate, 12), 7), 0);
+  if (!Array.isArray(list)) return [];
+  return list
+    .map((g: any, i: number) => ({
+      url: dig(g, 0, 3, 3),
+      id: dig(g, 1, 0) ?? `http://googleusercontent.com/image_generation_content/${i}`,
+      alt: String(dig(g, 0, 3, 2) ?? ""),
+    }))
+    .filter((g: any) => typeof g.url === "string" && g.url.startsWith("http"));
+}
+
 const nextReqid = (s: ApiSession) => (s.reqid += 100_000);
 const sameText = (a: string, b: string) => a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
 
@@ -2297,8 +2332,9 @@ function apiCleanText(candidate: any): string {
   let text = String(dig(candidate, 1, 0) ?? "");
   if (/^https?:\/\/googleusercontent\.com\/card_content\/\d+/.test(text)) text = String(dig(candidate, 22, 0) ?? text);
   return text
-    .replace(/https?:\/\/googleusercontent\.com\/(?:\w+\/)+\d+\n*/g, "")
-    .replace(/\[cite(?:_start|_end|:\s*[\d,\s]+)\]/g, "");
+    .replace(/https?:\/\/googleusercontent\.com\/(?:[\w-]+\/)+[\w-]+\n*/g, "")
+    .replace(/\[cite(?:_start|_end|:\s*[\d,\s]+)\]/g, "")
+    .trim();
 }
 
 /** Markdown to plain text, close to what the browser path prints. */
@@ -2314,7 +2350,7 @@ function markdownToPlain(md: string): string {
 }
 
 /** `final`: an answer not worth retrying (the usage limit). */
-type ApiAnswer = { answer: string; cid: string; error: boolean; final?: boolean };
+type ApiAnswer = { answer: string; cid: string; error: boolean; final?: boolean; images: ApiImage[]; rid: string; rcid: string };
 
 /** Ask one question; `meta` is [cid, rid, rcid] or empty for a new chat. */
 async function apiGenerate(
@@ -2323,7 +2359,8 @@ async function apiGenerate(
   meta: string[],
   timeoutMs: number,
   onText: (text: string) => void,
-  trace: (msg: string) => void = () => {}
+  trace: (msg: string) => void = () => {},
+  onThinking: () => void = () => {}
 ): Promise<ApiAnswer> {
   const t0 = Date.now();
   const uuid = randomUUID().toUpperCase();
@@ -2367,6 +2404,9 @@ async function apiGenerate(
   const sentTo = () => cid || API_NEW_CHAT;
   try {
     let sent = false; // a reply id arrived
+    let rid = "";
+    let rcid = "";
+    let images: ApiImage[] = [];
     let text = "";
     let done = false;
     let errorCode: number | undefined;
@@ -2389,6 +2429,7 @@ async function apiGenerate(
         const m = dig(j, 1);
         if (Array.isArray(m)) {
           if (typeof m[0] === "string" && m[0]) cid = m[0];
+          if (typeof m[1] === "string" && m[1]) rid = m[1];
           if (typeof m[1] === "string" && m[1] && !sent) {
             sent = true;
             trace(`reply id after ${Date.now() - t0}ms`);
@@ -2396,6 +2437,10 @@ async function apiGenerate(
         }
         const cand = dig(j, 4, 0);
         if (!Array.isArray(cand)) continue;
+        if (typeof cand[0] === "string" && cand[0]) rcid = cand[0];
+        if (dig(cand, 37, 0, 0)) onThinking();
+        const found = apiImages(cand);
+        if (found.length) images = found;
         const t = apiCleanText(cand);
         if (dig(cand, 8, 0) === 2 && !done) {
           done = true;
@@ -2424,7 +2469,7 @@ async function apiGenerate(
     }
     handle(parser.feed(decoder.decode()));
 
-    if (errorCode === 1037) return { answer: "Gemini usage limit reached (error 1037). Try again later.", cid, error: true, final: true };
+    if (errorCode === 1037) return { answer: "Gemini usage limit reached (error 1037). Try again later.", cid, error: true, final: true, images: [], rid, rcid };
     if (errorCode !== undefined) {
       const known: Record<number, [ApiFailKind, string]> = {
         1013: ["net", "a temporary Gemini error"],
@@ -2438,10 +2483,10 @@ async function apiGenerate(
     }
     if (!frames) throw new ApiFail("format", "the answer stream had no readable frames");
     if (!sent || !cid) throw new ApiFail("format", "the answer carried no chat or reply id");
-    if (done && !text) throw new ApiFail("skip", "the answer has no text (an image or a card?)");
-    if (!text) throw new ApiFail("format", "the answer carried no text at the expected position");
+    if (done && !text && !images.length) throw new ApiFail("skip", "the answer has no text or image (a card?)");
+    if (!text && !images.length) throw new ApiFail("format", "the answer carried no text at the expected position");
     if (!done) throw new ApiFail("format", "the answer never reported completion");
-    return { answer: text, cid, error: isErrorAnswer(text) };
+    return { answer: text, cid, error: !images.length && isErrorAnswer(text), images, rid, rcid };
   } catch (err: any) {
     if (err instanceof ApiFail) throw new ApiFail(err.kind, err.message, sentTo());
     throw new ApiFail("format", `unexpected error while reading the answer: ${err?.message ?? err}`, sentTo());
@@ -2547,6 +2592,162 @@ async function recoverAnswer(
   return runBrowser({ ...opts, ...where, question: "", fresh: false, transcript: true, answerTo: opts.question }, t0);
 }
 
+const IMAGE_DIR = process.env.GEMINI_IMAGE_DIR || join(HOME, "Pictures", "gemini");
+/** Longest side of the terminal preview, in pixels (the saved file is full size). */
+const PREVIEW_PX = Number(process.env.GEMINI_PREVIEW_PX) || 512;
+
+/** Download a generated image the way Gemini's page does: with `alr=yes`
+ *  each hop answers with the next link as text (googleusercontent →
+ *  lh3.google.com, which checks the session → a signed googleusercontent
+ *  link), until one answers with the image itself. */
+async function apiFetchImage(jar: ApiJar, url: string): Promise<Response> {
+  for (let hop = 0; hop < 6; hop++) {
+    const host = new URL(url).hostname;
+    const google = host.endsWith(".google.com");
+    const res = await fetch(url, {
+      headers: {
+        "User-Agent": API_HEADERS["User-Agent"],
+        Accept: "*/*",
+        Origin: ORIGIN,
+        Referer: `${ORIGIN}/`,
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": google ? "same-site" : "cross-site",
+        ...(google ? { Cookie: apiCookieHeader(jar, host) } : {}),
+      },
+      redirect: "manual",
+      signal: AbortSignal.timeout(60_000),
+    });
+    if ((res.headers.get("content-type") ?? "").startsWith("image/")) return res;
+    const loc = res.headers.get("location");
+    const next = res.status >= 300 && res.status < 400 && loc ? new URL(loc, url).href : res.ok ? (await res.text()).trim() : "";
+    if (!/^https:\/\//.test(next)) throw new Error(`HTTP ${res.status} from ${host}`);
+    url = next;
+  }
+  throw new Error("too many hops");
+}
+
+/** Draw an image with kitty's icat. icat normally asks the terminal for its
+ *  size and transfer modes, and inside tmux those answers may never arrive,
+ *  so there it gets the pane size up front and streams the image inline
+ *  (needs tmux `allow-passthrough on`). A time limit keeps a stuck display
+ *  from ever holding up the answer. */
+function showImage(file: string, opts: Options): void {
+  const args = ["kitty", "+icat", "--align", "left"];
+  if (process.env.TMUX) {
+    const cell = Bun.spawnSync(["tmux", "display", "-p", "#{client_cell_width} #{client_cell_height}"]).stdout.toString().trim().split(" ").map(Number);
+    const cols = process.stdout.columns || 80;
+    const rows = process.stdout.rows || 24;
+    const [cw, ch] = cell.length === 2 && cell.every((n) => n > 0) ? cell : [10, 20];
+    args.push("--passthrough=tmux", "--transfer-mode=stream", `--use-window-size=${cols},${rows},${cols * cw},${rows * ch}`);
+  }
+  args.push("--stdin=no", file);
+  // Under rlwrap (the interactive wrapper) our terminal is rlwrap's pty,
+  // which garbles the image's escape codes: draw on the real terminal.
+  const tty = realTerminal();
+  let fd: number | null = null;
+  try {
+    fd = tty ? openSync(tty, "w") : null;
+  } catch {}
+  if (fd !== null) Bun.sleepSync(100); // let rlwrap flush the text before it
+  const shown = Bun.spawnSync(args, { stdin: "ignore", stdout: fd ?? "inherit", stderr: "pipe", timeout: 8_000 });
+  if (fd !== null) closeSync(fd);
+  if (shown.exitCode !== 0) log(opts, `kitty +icat did not finish (exit ${shown.exitCode ?? shown.signalCode}): ${shown.stderr.toString().trim()}`);
+}
+
+/** The terminal device the user actually looks at, when ours is a relay
+ *  (rlwrap's pty): tmux's pane, else the terminal rlwrap writes to. */
+function realTerminal(): string | null {
+  if (!process.env.RLWRAP_IN_USE) return null;
+  if (process.env.TMUX) {
+    const pane = Bun.spawnSync(["tmux", "display", "-p", ...(process.env.TMUX_PANE ? ["-t", process.env.TMUX_PANE] : []), "#{pane_tty}"]).stdout.toString().trim();
+    if (pane.startsWith("/dev/")) return pane;
+  }
+  // Walk up to rlwrap and use its stdout.
+  for (let pid = process.ppid, i = 0; pid > 1 && i < 10; i++) {
+    try {
+      if (readFileSync(`/proc/${pid}/comm`, "utf8").trim() === "rlwrap") {
+        const out = readlinkSync(`/proc/${pid}/fd/1`);
+        return out.startsWith("/dev/") ? out : null;
+      }
+      const st = readFileSync(`/proc/${pid}/stat`, "utf8");
+      pid = Number(st.slice(st.lastIndexOf(")") + 2).split(" ")[1]);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/** Save an answer's generated images and show them in kitty (also inside tmux). */
+async function apiSaveImages(s: ApiSession, r: ApiAnswer, opts: Options): Promise<string[]> {
+  mkdirSync(IMAGE_DIR, { recursive: true });
+  const d = new Date();
+  const p2 = (n: number) => String(n).padStart(2, "0");
+  const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
+  const chat = r.cid.replace(/^c_/, "") || "new";
+  const saved: string[] = [];
+  for (const [i, img] of r.images.entries()) {
+    try {
+      // =s0-rp: the original size, as lossless PNG.
+      const res = await apiFetchImage(s.jar, `${img.url.replace(/=[\w-]+$/, "")}=s0-rp?alr=yes`);
+      const type = (res.headers.get("content-type") ?? "").split(";")[0].trim();
+      const ext = { "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" }[type] ?? "png";
+      const file = join(IMAGE_DIR, `${chat}-${stamp}-${i + 1}.${ext}`);
+      writeFileSync(file, new Uint8Array(await res.arrayBuffer()));
+      saved.push(file);
+      note(`saved image ${file}`);
+    } catch (err: any) {
+      warn(`could not download generated image ${i + 1}: ${err?.message ?? err}`);
+    }
+  }
+  if (saved.length && !opts.json && process.stdout.isTTY && (process.env.KITTY_WINDOW_ID || /kitty/.test(process.env.TERM ?? ""))) {
+    // Show a small preview, not the saved original: inside tmux the image
+    // travels as escape codes, and 1.8 MB of them is slow and fragile.
+    const dir = mkdtempSync(join(tmpdir(), "gemini-preview-"));
+    try {
+      for (const [i, img] of r.images.entries()) {
+        try {
+          const res = await apiFetchImage(s.jar, `${img.url.replace(/=[\w-]+$/, "")}=s${PREVIEW_PX}?alr=yes`);
+          const file = join(dir, `${i + 1}.jpg`);
+          writeFileSync(file, new Uint8Array(await res.arrayBuffer()));
+          showImage(file, opts);
+        } catch (err: any) {
+          log(opts, `no preview for image ${i + 1}: ${err?.message ?? err}`);
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  return saved;
+}
+
+/** A live "waiting… 12s" line on stderr while Gemini is silent (thinking or
+ *  drawing an image can take minutes), so a long wait never looks stuck. */
+function waitStatus(opts: Options) {
+  const on = !!process.stderr.isTTY && !opts.json;
+  const t0 = Date.now();
+  let label = "waiting for Gemini";
+  let shown = false;
+  let timer: any = null;
+  const draw = () => {
+    shown = true;
+    process.stderr.write(`\r\x1b[2K${dim(`${label}… ${Math.round((Date.now() - t0) / 1000)}s`)}`);
+  };
+  const stop = () => {
+    if (timer) clearInterval(timer);
+    timer = null;
+    if (shown) process.stderr.write("\r\x1b[2K");
+    shown = false;
+  };
+  if (on) timer = setInterval(draw, 1000);
+  return {
+    thinking: () => void (label = "thinking"),
+    stop,
+  };
+}
+
 /** Ask through the web API. Returns null when the browser should take over. */
 async function runViaApi(opts: Options, t0: number): Promise<number | null> {
   const target = apiTarget(opts);
@@ -2562,12 +2763,19 @@ async function runViaApi(opts: Options, t0: number): Promise<number | null> {
     log(opts, `web API ready in ${Date.now() - t0}ms`);
     const meta = target ? await apiLatestTurn(s, target) : [];
     if (target) log(opts, `continuing ${target}`);
-    const generate = (m: string[]) =>
-      apiGenerate(s!, opts.question, m, opts.timeoutMs, (text) => {
-        if (!streamed) log(opts, `first text after ${Date.now() - t0}ms`);
-        streamed = true;
-        printer.push(view(text));
-      }, (msg) => log(opts, msg));
+    const generate = async (m: string[]) => {
+      const wait = waitStatus(opts);
+      try {
+        return await apiGenerate(s!, opts.question, m, opts.timeoutMs, (text) => {
+          wait.stop();
+          if (!streamed) log(opts, `first text after ${Date.now() - t0}ms`);
+          streamed = true;
+          printer.push(view(text));
+        }, (msg) => log(opts, msg), wait.thinking);
+      } finally {
+        wait.stop();
+      }
+    };
     let r = await generate(meta);
     answered = r.cid || API_NEW_CHAT;
     if (r.error && !r.final && r.cid) {
@@ -2579,6 +2787,7 @@ async function runViaApi(opts: Options, t0: number): Promise<number | null> {
     apiFault("sent", r.cid);
     printer.finish(view(r.answer));
     writeApiState({ lastOk: Date.now() });
+    const saved = r.images.length ? await apiSaveImages(s, r, opts) : [];
 
     const id = r.cid.replace(/^c_/, "");
     const url = `${ORIGIN}/app/${id}`;
@@ -2590,7 +2799,7 @@ async function runViaApi(opts: Options, t0: number): Promise<number | null> {
     }
     if (opts.json) {
       const answer = view(r.answer);
-      console.log(JSON.stringify({ ok: !r.error, question: opts.question, answer, error: r.error, ms: Date.now() - t0, chars: answer.length, url, via: "api" }, null, 2));
+      console.log(JSON.stringify({ ok: !r.error, question: opts.question, answer, error: r.error, ms: Date.now() - t0, chars: answer.length, url, images: saved, via: "api" }, null, 2));
     }
     log(opts, `done in ${Date.now() - t0}ms total (web API)`);
     if (r.error) {
