@@ -1,0 +1,25 @@
+#!/bin/env bash
+
+# tmux-run CMD...
+# Run one command, then hold the window open until Enter is pressed.
+# Bound to prefix+r in ~/.tmux.conf, which opens it in a throwaway window.
+# The command goes through an interactive shell, so the aliases and functions
+# from ~/.bashrc work.
+
+cmd=$*
+[ -z "$cmd" ] && exit
+
+# The hold runs as the EXIT trap of the shell that ran the command: that shell
+# still owns the terminal after a Ctrl-C, an `exit` or a syntax error, so the
+# window always waits for Enter instead of vanishing or hanging.
+exec bash -ic '
+    _tmux_run_hold() {
+        local status=$? colour=32
+        trap - EXIT
+        [ "$status" -ne 0 ] && colour=31
+        printf "\n\e[%sm[exit %d]\e[0m \e[2menter to close\e[0m " "$colour" "$status"
+        read -r
+    }
+    trap _tmux_run_hold EXIT
+    eval "$1"
+' tmux-run "$cmd"
