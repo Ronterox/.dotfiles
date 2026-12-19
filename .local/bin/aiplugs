@@ -23,9 +23,15 @@ set -euo pipefail
 # Leading KEY=value words become the server's env. A leading ~ expands to $HOME.
 # Words split on whitespace; quoting inside a definition is not supported.
 # Names: letters, digits, _ and -.
+# --bind: the MCP also registers its browser (~/.cache/ms-playwright/b/ + a socket in /run/user/<uid>/playwright/),
+# so other local programs (e.g. PinescriptLSP's tv CLI) can attach to the same browser; opt-in since @playwright/mcp 0.0.87.
 declare -A PLUGINS=(
-    [playwright]="bunx @playwright/mcp@latest --browser chrome"
-    [playwright-firefox]="bunx @playwright/mcp@latest --browser firefox --user-data-dir ~/.cache/playwright-mcp-firefox-gemini"
+    [playwright]="bunx --bun @playwright/mcp@latest --browser chrome --bind"
+    [playwright-firefox]="bunx --bun @playwright/mcp@latest --browser firefox --user-data-dir ~/.cache/playwright-mcp-firefox-gemini --bind"
+    # No window, so it can't take focus; the browser closes after 6 idle minutes.
+    [playwright-headless]="bunx --bun @playwright/mcp@latest --browser chrome --headless --idle-timeout 360000 --bind"
+    # Desktop control (HarnessTools/deskpilot).
+    [deskpilot]="~/Documents/Projects/AIProjects/HarnessTools/deskpilot/.venv/bin/deskpilot"
 )
 
 die() { printf 'aiplugs: %s\n' "$*" >&2; exit 1; }

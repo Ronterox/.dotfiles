@@ -72,6 +72,8 @@ type Options = {
   list: boolean;
   search?: string;
   session?: string;
+  /** Chats to delete (id, URL, or title substring). */
+  delete: string[];
   last: boolean;
   fresh: boolean;
   transcript: boolean;
@@ -154,6 +156,8 @@ Conversations:
       --new           Start a clean chat (default when no --session/--last)
       --transcript    Print the whole conversation so far (with --session/--last,
                       defaults to the most recent chat) and exit
+      --delete REF    Delete a chat (id, URL, or title substring) and exit;
+                      repeat for several (web API only)
 
 Output:
   -j, --json          Print one JSON object (answer, url, timings...)
@@ -208,6 +212,7 @@ function parseArgs(argv: string[]): Options {
     executable: process.env.GEMINI_CHROMIUM,
     timeoutMs: ANSWER_TIMEOUT_MS,
     list: false,
+    delete: [],
     last: false,
     fresh: false,
     transcript: false,
@@ -234,6 +239,7 @@ function parseArgs(argv: string[]): Options {
       case "-l": case "--list": opts.list = true; break;
       case "-s": case "--search": opts.search = argv[++i] ?? usage(1); break;
       case "--session": opts.session = argv[++i] ?? usage(1); break;
+      case "--delete": opts.delete.push(argv[++i] ?? usage(1)); break;
       case "--last": opts.last = true; break;
       case "--new": opts.fresh = true; break;
       case "--transcript": case "--dump": opts.transcript = true; break;
@@ -276,7 +282,7 @@ function parseArgs(argv: string[]): Options {
     }
   }
   opts.question = parts.join(" ").trim();
-  if (!opts.question && !opts.login && !opts.reseed && !opts.list && !opts.search && !opts.serve && !opts.stopServer && !opts.clearCache && !opts.status && !opts.transcript) {
+  if (!opts.question && !opts.login && !opts.reseed && !opts.list && !opts.search && !opts.serve && !opts.stopServer && !opts.clearCache && !opts.status && !opts.transcript && !opts.delete.length) {
     if (!process.stdin.isTTY) opts.question = readFileSync(0, "utf8").trim();
     if (!opts.question && !opts.session && !opts.last) usage(1);
   }
@@ -2824,6 +2830,29 @@ async function apiTranscript(s: ApiSession, cid: string, view: (md: string) => s
   return turns;
 }
 
+/** --delete: delete each named chat through the web API (the browser path has
+ *  no delete), confirming it is gone. Stops at the first failure. */
+async function runDelete(opts: Options, t0: number): Promise<number> {
+  const s = await apiInit(apiCookies(opts.profile)).catch((err: any) => {
+    throw new Error(`could not reach Gemini's web API: ${err?.message ?? err}`);
+  });
+  log(opts, `web API ready in ${Date.now() - t0}ms`);
+  for (const ref of opts.delete) {
+    const id = await apiResolveChat(s, { ...opts, session: ref, last: false, fresh: false });
+    const cid = `c_${id}`;
+    if (!(await apiNewestTurn(s, cid))) throw new Error(`chat ${id} was not found; see --list`);
+    const title = readSessionCache().find((c) => c.id === id)?.title ?? "";
+    await apiBatch(s, "GzXR5e", [cid]);
+    if (await apiNewestTurn(s, cid)) throw new Error(`Gemini accepted the delete of ${id} but the chat is still there`);
+    const rest = readSessionCache().filter((c) => c.id !== id);
+    if (rest.length) writeSessionCache(rest);
+    else rmSync(SESSIONS_CACHE, { force: true });
+    console.log(`deleted ${id}${title ? `  ${title}` : ""}`);
+  }
+  log(opts, `done in ${Date.now() - t0}ms total (web API)`);
+  return 0;
+}
+
 /** Requests that need the browser itself. */
 const apiEligible = (opts: Options) => !(opts.browser || opts.headed || opts.reseed);
 
@@ -3551,6 +3580,8 @@ async function main(): Promise<number> {
       return 0;
     }
   }
+
+  if (opts.delete.length) return runDelete(opts, t0);
 
   const viaApi = await runViaApi(opts, t0);
   if (viaApi !== null) return viaApi;

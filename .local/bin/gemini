@@ -17,7 +17,7 @@ if [[ -t 0 && -z "$RLWRAP_IN_USE" ]] && command -v rlwrap >/dev/null 2>&1; then
 	export RLWRAP_IN_USE=1 INPUTRC="$inputrc"
 	exec rlwrap -m \
 		-H ~/.gemini_history \
-		-f <(printf '%s\n' /resume /new /list /help /exit /status) \
+		-f <(printf '%s\n' /resume /delete /new /list /help /exit /status) \
 		-b " \t\n\"\\'\`@$><=;|&{(" \
 		"$0" "$@"
 fi
@@ -89,12 +89,22 @@ while set-window-title && IFS= read -rp "$(prompt-line)" prompt; do
 		gemini.ts --session "$session_id" --pretty --chat-file "$chat_file" -v --transcript
 		load-chat
 		;;
+	/delete)
+		picks=$(gemini.ts --list | fzf -m --with-nth=2.. --query="$rest" --prompt="delete (tab: several)> ") || continue
+		del=()
+		while read -r id _; do
+			[[ -n $id ]] && del+=(--delete "$id")
+			[[ $id == "$session_id" ]] && session_id="" session_title=""
+		done <<<"$picks"
+		((${#del[@]})) && gemini.ts "${del[@]}"
+		;;
 	/status)
 		gemini.ts --status
 		;;
 	/help)
 		cat <<-EOF
 		/resume [text] - pick a recent chat (fzf) and show its transcript
+		/delete [text] - pick chats (fzf, tab for several) and delete them
 		/new           - start a new chat with the next message
 		/list          - list recent chats
 		/status        - background browser status

@@ -740,13 +740,8 @@ alias slides-generate='bunx @marp-team/marp-cli@latest --pdf --theme gaia'
 
 # ------------------- ffmpeg  -------------------
 
-record() {
-	ffmpeg -f x11grab -video_size 1920x1080 -framerate 30 -i :1 \
-	-f pulse -i default \
-	-c:v libx264 -preset veryfast -c:a aac output.mp4
-}
-alias record-low='ffmpeg -video_size 1920x1080 -framerate 30 -f x11grab -i :1 -f alsa -ac 2 -i hw:0 output.mp4'
-alias record-silent='ffmpeg -f x11grab -video_size 1920x1080 -framerate 30 -i :1 output.mp4'
+alias record-low='record --low'
+alias record-silent='record --silent'
 
 # ------------------- Search -------------------
 
@@ -817,9 +812,12 @@ cargo-clean-cache() { rip -i ~/.cargo/registry/index/* ~/.cargo/.package-cache; 
 export PATH=/usr/local/cuda/bin:$PATH
 
 alias dsh='bunx @deepseek-ai/dsh'
+
 alias skills='bunx skills'
 alias ping-telegram='pingme telegram --token $(pass show telegram/token/teto) --channel $(pass show telegram/id/me) --msg'
 alias watch-files='fswatch -r -x --event Created --event Updated --event Removed --event Renamed --event AttributeModified .'
+
+alias ptn='uvx ptn' # cloudflare web terminal
 
 # ------------------- Java -------------------
 
@@ -1242,7 +1240,8 @@ send() { tmux-send-cmd "$@" "$0 $*"; }
 #       ↑↓ choose view (screen as it is now) / head / tail, type N for head/tail
 #       (of the whole scrollback), Enter keeps it, Esc skips the pane.
 tmuxcap() {
-    local pick="" p title width=${COLUMNS:-$(tput cols 2>/dev/null || echo 80)} rule
+	# width=${COLUMNS:$(tput cols || 80)}
+    local pick="" p title width=125 rule
     [ "$1" = -p ] && { pick=1; shift; }
 
     # Per pane: view = the screen now, hist = whole scrollback minus trailing blanks
