@@ -7,7 +7,7 @@
 #   costs --show-all      also show the ones with nothing to report
 #   costs openrouter      show one provider
 #                         (openrouter | opencode | zai | minimax | claude |
-#                          codex | agy | google)
+#                          codex | agy | flow | google-one | google)
 #
 # API keys are read from the opencode credential store -- the sqlite database
 # (~/.local/share/opencode/opencode.db, "credential" table) with a fallback to
@@ -25,6 +25,9 @@
 #   ANTHROPIC_WORKSPACE_ID  workspace (wrkspc_...) for unbound API keys
 #   CLAUDE_CONSOLE_COOKIE   override the Console session cookie (else read
 #                           from the newest Firefox profile)
+#   GOOGLE_COOKIE           override the Google session cookie (else read
+#                           from the newest Firefox profile)
+#   GOOGLE_AUTHUSER         Google account index for Flow / Google One (default 0)
 #   COSTS_QUIET=1           suppress the progress spinner
 #   COSTS_TIMEOUT        per-request timeout in seconds (default 20)
 #
@@ -50,8 +53,8 @@ costs - usage, credits and remaining quota across your AI providers
 
 usage: costs [--show-all] [provider]
 
-providers: openrouter | opencode | zai | minimax | claude | codex | agy | google
-           credits                                   (default: all)
+providers: openrouter | opencode | zai | minimax | claude | codex | agy |
+           flow | google-one | google | credits      (default: all)
 
 by default only sections reporting usage or cost are shown. --show-all also
 lists the ones with nothing to report (expired keys, endpoints that expose no
@@ -65,6 +68,8 @@ env:
   ANTHROPIC_ADMIN_KEY Admin/org key for Claude spend (ANTHROPIC_API_KEY also)
   ANTHROPIC_WORKSPACE_ID  workspace id for an unbound Anthropic API key
   CLAUDE_CONSOLE_COOKIE   Console session cookie (else: Firefox profile)
+  GOOGLE_COOKIE           Google session cookie (else: Firefox profile)
+  GOOGLE_AUTHUSER         Google account index for Flow / One (default 0)
   COSTS_TIMEOUT       per-request timeout in seconds (default 20)
 EOF
 }
@@ -550,7 +555,7 @@ render_codex() {
 }
 
 render_agy() {
-	local bin json g name frac reset
+	local bin json cjson g name frac reset credits
 	command -v agy >/dev/null 2>&1 || return 1
 	header "Antigravity (agy)"
 
@@ -572,9 +577,358 @@ render_agy() {
 		[ "$reset" = - ] && reset=
 		field "$g" "$(pct "$frac") used  ($name)${reset:+  resets $(iso "$reset")}"
 	done
+
+	if cjson=$(timeout "$TIMEOUT" agy -p /credits --output-format json 2>/dev/null); then
+		credits=$(jq -r '.command.data.remaining_credits // empty' <<<"$cjson" 2>/dev/null)
+		[ -n "$credits" ] && field "AI credits" "$credits remaining (overage)"
+	fi
 }
 
-render_google() {
+# Google Flow credits and reset time via Flow's internal clients6 RPC, using
+# the Google session cookies from the newest Firefox profile (or GOOGLE_COOKIE).
+# If the internal RPC fails or changes shape while a Google session is present,
+# surface the error so it is obvious the endpoint needs reworking.
+render_google_flow() {
+	command -v python3 >/dev/null 2>&1 || return 0
+	local out ok status credits sub_credits reset tier err_msg
+	out=$(TIMEOUT="$TIMEOUT" python3 - <<'PY' 2>/dev/null
+import glob, hashlib, json, os, re, sqlite3, time, urllib.error, urllib.request
+
+timeout = int(os.environ.get("TIMEOUT", "20"))
+authuser = os.environ.get("GOOGLE_AUTHUSER", "0")
+origin = "https://flow.google.com"
+default_key = "AIzaSyDSjGxWlo68HcGt6mbaIq9YbkKhFQnt3sk"
+
+def load_cookies():
+	raw = os.environ.get("GOOGLE_COOKIE", "").strip()
+	if raw:
+		d = {}
+		for part in raw.split(";"):
+			if "=" in part:
+				k, v = part.split("=", 1)
+				d[k.strip()] = v.strip()
+		return d
+	profiles = sorted(
+		glob.glob(os.path.expanduser("~/.mozilla/firefox/*/cookies.sqlite")),
+		key=os.path.getmtime, reverse=True,
+	)
+	for db in profiles:
+		try:
+			con = sqlite3.connect(f"file:{db}?mode=ro&immutable=1", uri=True)
+			rows = con.execute(
+				"select name, value from moz_cookies where host like '%google.com'"
+			).fetchall()
+			con.close()
+			if rows:
+				return dict(rows)
+		except Exception:
+			pass
+	return {}
+
+cookies = load_cookies()
+if not cookies or not any(k in cookies for k in ("SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID")):
+	print(json.dumps({"state": "no_session"}))
+	raise SystemExit(0)
+
+ck_header = "; ".join(f"{k}={v}" for k, v in cookies.items())
+
+def make_auth():
+	ts = str(int(time.time()))
+	parts = []
+	for scheme, cname in (
+		("SAPISIDHASH", "SAPISID"),
+		("SAPISID1PHASH", "__Secure-1PAPISID"),
+		("SAPISID3PHASH", "__Secure-3PAPISID"),
+	):
+		v = cookies.get(cname)
+		if v:
+			h = hashlib.sha1(f"{ts} {v} {origin}".encode()).hexdigest()
+			parts.append(f"{scheme} {ts}_{h}")
+	return " ".join(parts)
+
+def fetch_credits(api_key):
+	url = f"https://aisandbox-pa.clients6.google.com/v1/credits?key={api_key}"
+	req = urllib.request.Request(url, headers={
+		"Authorization": make_auth(),
+		"Cookie": ck_header,
+		"Origin": origin,
+		"Referer": origin + "/",
+		"X-Goog-AuthUser": authuser,
+		"Accept": "application/json",
+		"User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0",
+	})
+	try:
+		with urllib.request.urlopen(req, timeout=timeout) as r:
+			return r.status, r.read().decode("utf-8", "ignore")
+	except urllib.error.HTTPError as e:
+		return e.code, e.read().decode("utf-8", "ignore")
+	except Exception as e:
+		return 0, str(e)
+
+def fetch_web_key():
+	req = urllib.request.Request(origin, headers={
+		"Cookie": ck_header,
+		"User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0",
+	})
+	try:
+		with urllib.request.urlopen(req, timeout=timeout) as r:
+			html = r.read().decode("utf-8", "ignore")
+		m = re.search(r'"K21R3e":"(AIza[^"]+)"', html)
+		return m.group(1) if m else None
+	except Exception:
+		return None
+
+code, body = fetch_credits(default_key)
+# If the embedded public web key was rotated, pull the fresh one from flow.google.com and retry once.
+if code in (400, 403):
+	fresh = fetch_web_key()
+	if fresh and fresh != default_key:
+		code, body = fetch_credits(fresh)
+
+if code != 200:
+	msg = ""
+	try:
+		j = json.loads(body)
+		msg = (j.get("error") or {}).get("message") or j.get("message") or ""
+	except Exception:
+		msg = body.strip().splitlines()[0][:140] if body else ""
+	print(json.dumps({"state": "error", "code": code, "error": msg or f"HTTP {code}"}))
+	raise SystemExit(0)
+
+try:
+	data = json.loads(body)
+except Exception as e:
+	print(json.dumps({"state": "error", "code": code, "error": f"invalid JSON: {e}"}))
+	raise SystemExit(0)
+
+if "credits" not in data:
+	print(json.dumps({"state": "error", "code": code, "error": f"unexpected payload keys: {sorted(data.keys())}"}))
+	raise SystemExit(0)
+
+print(json.dumps({"state": "ok", "data": data}))
+PY
+)
+	[ -n "$out" ] || return 0
+	status=$(jq -r '.state // empty' <<<"$out" 2>/dev/null)
+	if [ "$status" = "no_session" ]; then
+		[ "${COSTS_VERBOSE:-0}" = 1 ] || return 0
+		header "Google - Flow"
+		note "no Google session - log in at flow.google.com in Firefox"
+		return 0
+	fi
+
+	header "Google - Flow"
+	if [ "$status" != "ok" ]; then
+		mark_useful
+		err_msg=$(jq -r '"HTTP \(.code // 0): \(.error // "unknown error")"' <<<"$out" 2>/dev/null)
+		field status "internal RPC failed ($err_msg) - endpoint may have changed"
+		note "check https://flow.google.com or https://one.google.com/ai/credits"
+		return 0
+	fi
+
+	credits=$(jq -r '.data.credits // empty' <<<"$out")
+	sub_credits=$(jq -r '.data.subscriptionCredits // empty' <<<"$out")
+	reset=$(jq -r '.data.refreshTime // empty' <<<"$out")
+	tier=$(jq -r '[.data.userPaygateTier, .data.sku] | map(select(. != null and . != "")) | join(" / ")' <<<"$out")
+
+	if [ -n "$sub_credits" ] && [ "$sub_credits" != "$credits" ]; then
+		local topup=$(( credits - sub_credits ))
+		field "Credits" "$credits left ($sub_credits plan + $topup top-up)"
+	else
+		field "Credits" "$credits left"
+	fi
+	if [ -n "$reset" ]; then
+		local days="" reset_ts now_ts
+		reset_ts=$(date -d "$reset" +%s 2>/dev/null || true)
+		now_ts=$(date +%s)
+		if [ -n "$reset_ts" ] && [ "$reset_ts" -gt "$now_ts" ]; then
+			days="  (in $(( (reset_ts - now_ts + 43200) / 86400 ))d)"
+		fi
+		field "Resets" "$(iso "$reset")$days"
+	fi
+	[ -n "$tier" ] && field "Tier" "$tier"
+}
+
+# Google One subscription summary (plan, storage breakdown, included Google AI
+# tools & benefits) from one.google.com SSR data using the Firefox Google session.
+render_google_one() {
+	command -v python3 >/dev/null 2>&1 || return 0
+	local out status plan storage breakdown tools err_msg
+	out=$(TIMEOUT="$TIMEOUT" python3 - <<'PY' 2>/dev/null
+import glob, json, os, re, sqlite3, urllib.error, urllib.request
+
+timeout = int(os.environ.get("TIMEOUT", "20"))
+authuser = os.environ.get("GOOGLE_AUTHUSER", "0")
+
+def load_cookie_header():
+	raw = os.environ.get("GOOGLE_COOKIE", "").strip()
+	if raw:
+		return raw
+	profiles = sorted(
+		glob.glob(os.path.expanduser("~/.mozilla/firefox/*/cookies.sqlite")),
+		key=os.path.getmtime, reverse=True,
+	)
+	for db in profiles:
+		try:
+			con = sqlite3.connect(f"file:{db}?mode=ro&immutable=1", uri=True)
+			rows = con.execute(
+				"select name, value from moz_cookies where host like '%google.com'"
+			).fetchall()
+			con.close()
+			if rows:
+				return "; ".join(f"{k}={v}" for k, v in dict(rows).items())
+		except Exception:
+			pass
+	return ""
+
+ck = load_cookie_header()
+if not ck or "SAPISID=" not in ck:
+	print(json.dumps({"state": "no_session"}))
+	raise SystemExit(0)
+
+def fetch_blocks(path):
+	url = f"https://one.google.com{path}?authuser={authuser}"
+	req = urllib.request.Request(url, headers={
+		"Cookie": ck,
+		"User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0",
+		"Accept-Language": "en-US,en;q=0.9",
+	})
+	with urllib.request.urlopen(req, timeout=timeout) as r:
+		if "accounts.google.com" in r.geturl():
+			return None, "redirected to login"
+		html = r.read().decode("utf-8", "ignore")
+	blocks = {}
+	for k, d in re.findall(r"AF_initDataCallback\(\{key:\s*'([^']+)'.*?data:(.*?), sideChannel:", html, re.S):
+		try:
+			blocks[k] = json.loads(d)
+		except Exception:
+			pass
+	return blocks, None
+
+try:
+	home, err = fetch_blocks("/home")
+	if err:
+		print(json.dumps({"state": "error", "error": err}))
+		raise SystemExit(0)
+	ben, _ = fetch_blocks("/benefits")
+except urllib.error.HTTPError as e:
+	print(json.dumps({"state": "error", "error": f"HTTP {e.code}"}))
+	raise SystemExit(0)
+except Exception as e:
+	print(json.dumps({"state": "error", "error": str(e)}))
+	raise SystemExit(0)
+
+# Walk nested lists to pull plan, storage breakdown, and benefits without relying
+# solely on fragile ds:<n> numbers.
+size_re = re.compile(r"^\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|TB|PB)$")
+plan_name = ""
+plan_cap = ""
+used_total = ""
+cap_total = ""
+breakdown = []
+
+def walk(obj):
+	global plan_name, plan_cap, used_total, cap_total
+	if not isinstance(obj, list):
+		return
+	# Plan badge: [[null, "Google AI"], [null, "Pro"]]
+	if (len(obj) == 2 and all(isinstance(x, list) and len(x) >= 2 and x[0] is None and isinstance(x[1], str) for x in obj)):
+		cand = " ".join(x[1] for x in obj)
+		if "Google" in cand and not plan_name:
+			plan_name = cand
+	# Storage summary: [["5 TB"], ["11.64 GB"], ...]
+	if (len(obj) >= 2 and isinstance(obj[0], list) and len(obj[0]) == 1 and isinstance(obj[0][0], str)
+		and isinstance(obj[1], list) and len(obj[1]) == 1 and isinstance(obj[1][0], str)
+		and size_re.match(obj[0][0]) and size_re.match(obj[1][0])):
+		cap_total, used_total = obj[0][0], obj[1][0]
+	# Per-service storage item: [id, [bytes_str, "4.52 GB"], "Google Drive", ...]
+	if (len(obj) >= 4 and isinstance(obj[0], int) and isinstance(obj[1], list) and len(obj[1]) == 2
+		and isinstance(obj[1][1], str) and size_re.match(obj[1][1])
+		and isinstance(obj[2], str) and obj[2] in ("Google Drive", "Gmail", "Google Photos")):
+		label = obj[2].replace("Google ", "")
+		entry = f"{label} {obj[1][1]}"
+		if entry not in breakdown:
+			breakdown.append(entry)
+	for x in obj:
+		walk(x)
+
+for v in (home or {}).values():
+	walk(v)
+
+# Extract included benefits / tools from /benefits
+tools = []
+seen_ids = set()
+def walk_benefits(obj):
+	if not isinstance(obj, list):
+		return
+	# Benefit card: [hash, "BENEFIT_ID", ..., [null, "Title"], [null, "Desc"], ...]
+	if (len(obj) >= 9 and isinstance(obj[0], str) and len(obj[0]) == 32
+		and isinstance(obj[1], str) and obj[1].isupper()
+		and isinstance(obj[7], list) and len(obj[7]) >= 2 and isinstance(obj[7][1], str)):
+		bid = obj[1]
+		title = obj[7][1].split("•")[0].strip()
+		# Shorten verbose marketing titles for compact display
+		short = {
+			"Gemini with the best of Google AI": "Gemini Pro",
+			"Gemini in Gmail, Docs and more": "Gemini in Workspace",
+			"Google Flow and the next wave of creativity": "Google Flow",
+			"Google Home Premium subscription": "Google Home Premium",
+		}.get(title, title)
+		if bid not in seen_ids:
+			seen_ids.add(bid)
+			tools.append(short)
+	for x in obj:
+		walk_benefits(x)
+
+for v in (ben or {}).values():
+	walk_benefits(v)
+
+if not plan_name and not used_total and not tools:
+	print(json.dumps({"state": "error", "error": "Google One SSR structure changed - parser may need update"}))
+	raise SystemExit(0)
+
+plan_str = plan_name
+if cap_total and cap_total not in plan_str:
+	plan_str = f"{plan_str} ({cap_total})" if plan_str else cap_total
+
+print(json.dumps({
+	"state": "ok",
+	"plan": plan_str,
+	"storage": f"{used_total} / {cap_total}" if used_total and cap_total else "",
+	"breakdown": ", ".join(breakdown),
+	"tools": ", ".join(tools),
+}))
+PY
+)
+	[ -n "$out" ] || return 0
+	status=$(jq -r '.state // empty' <<<"$out" 2>/dev/null)
+	if [ "$status" = "no_session" ]; then
+		[ "${COSTS_VERBOSE:-0}" = 1 ] || return 0
+		header "Google One"
+		note "no Google session - log in at one.google.com in Firefox"
+		return 0
+	fi
+
+	header "Google One"
+	if [ "$status" != "ok" ]; then
+		mark_useful
+		err_msg=$(jq -r '.error // "unknown error"' <<<"$out" 2>/dev/null)
+		field status "failed ($err_msg)"
+		note "check https://one.google.com/home"
+		return 0
+	fi
+
+	plan=$(jq -r '.plan // empty' <<<"$out")
+	storage=$(jq -r '.storage // empty' <<<"$out")
+	breakdown=$(jq -r '.breakdown // empty' <<<"$out")
+	tools=$(jq -r '.tools // empty' <<<"$out")
+
+	[ -n "$plan" ] && field "Plan" "$plan"
+	[ -n "$storage" ] && field "Storage" "$storage${breakdown:+  ($breakdown)}"
+	[ -n "$tools" ] && field "Included" "$tools"
+}
+
+render_google_api() {
 	local k
 	k=$(key google); [ -n "$k" ] || return 1
 	header "Google - Gemini API"
@@ -587,6 +941,8 @@ render_google() {
 		field status "$(err "$BODY" "$HTTP_CODE")"
 	fi
 }
+
+render_google() { render_google_flow; render_google_one; render_google_api; }
 
 render_one() {
 	case "$1" in
@@ -602,6 +958,9 @@ render_one() {
 		credits)         render_anthropic_credits;;
 		codex)      render_codex;;
 		agy)        render_agy;;
+		flow)       render_google_flow;;
+		google-one) render_google_one;;
+		google-api) render_google_api;;
 		google)     render_google;;
 	esac
 }
@@ -619,6 +978,9 @@ job_label() {
 		credits)         printf 'Anthropic credits';;
 		codex)           printf 'Codex';;
 		agy)             printf 'Antigravity';;
+		flow)            printf 'Google Flow';;
+		google-one)      printf 'Google One';;
+		google-api)      printf 'Gemini API';;
 		google)          printf 'Google';;
 		*)               printf '%s' "$1";;
 	esac
@@ -629,7 +991,7 @@ job_label() {
 render_all() {
 	# one job per section: it keeps the console requests overlapping everything
 	# else, and lets a section with no data be dropped on its own
-	local order="openrouter opencode zai minimax claude anthropic-key credits anthropic-spend codex agy google"
+	local order="openrouter opencode zai minimax claude anthropic-key credits anthropic-spend codex agy flow google-one google-api"
 	local d n total=0 hidden=""
 
 	# sequential fallback (or COSTS_SEQUENTIAL=1) streams every section
@@ -689,6 +1051,8 @@ canonical() {
 		claude|anthropic)    printf 'anthropic';;
 		codex|openai)        printf 'codex';;
 		agy|antigravity)     printf 'agy';;
+		flow|google-flow)    printf 'flow';;
+		g1|one|google-one)   printf 'google-one';;
 		gemini|google)       printf 'google';;
 		credits)             printf 'credits';;
 		*)                   printf '?%s' "$1";;
