@@ -7,7 +7,7 @@
 #   costs --show-all      also show the ones with nothing to report
 #   costs openrouter      show one provider
 #                         (openrouter | opencode | zai | minimax | claude |
-#                          codex | agy | flow | google-one | google)
+#                          codex | agy | gemini | flow | google-one | google)
 #
 # API keys are read from the opencode credential store -- the sqlite database
 # (~/.local/share/opencode/opencode.db, "credential" table) with a fallback to
@@ -27,7 +27,9 @@
 #                           from the newest Firefox profile)
 #   GOOGLE_COOKIE           override the Google session cookie (else read
 #                           from the newest Firefox profile)
-#   GOOGLE_AUTHUSER         Google account index for Flow / Google One (default 0)
+#   GEMINI_COOKIE           override the Gemini web session cookie (else
+#                           GOOGLE_COOKIE or the newest Firefox profile)
+#   GOOGLE_AUTHUSER         Google account index for Gemini / Flow / One (default 0)
 #   COSTS_QUIET=1           suppress the progress spinner
 #   COSTS_TIMEOUT        per-request timeout in seconds (default 20)
 #
@@ -54,7 +56,7 @@ costs - usage, credits and remaining quota across your AI providers
 usage: costs [--show-all] [provider]
 
 providers: openrouter | opencode | zai | minimax | claude | codex | agy |
-           flow | google-one | google | credits      (default: all)
+           gemini | flow | google-one | google | credits      (default: all)
 
 by default only sections reporting usage or cost are shown. --show-all also
 lists the ones with nothing to report (expired keys, endpoints that expose no
@@ -69,7 +71,8 @@ env:
   ANTHROPIC_WORKSPACE_ID  workspace id for an unbound Anthropic API key
   CLAUDE_CONSOLE_COOKIE   Console session cookie (else: Firefox profile)
   GOOGLE_COOKIE           Google session cookie (else: Firefox profile)
-  GOOGLE_AUTHUSER         Google account index for Flow / One (default 0)
+  GEMINI_COOKIE           Gemini web cookie (else: GOOGLE_COOKIE / Firefox)
+  GOOGLE_AUTHUSER         Google account index for Gemini / Flow / One (default 0)
   COSTS_TIMEOUT       per-request timeout in seconds (default 20)
 EOF
 }
@@ -584,6 +587,270 @@ render_agy() {
 	fi
 }
 
+# Gemini web (gemini.google.com/usage) usage limits via Gemini's internal
+# Relay GraphQL endpoint, using the Firefox Google + gemini.google.com session
+# cookies (or GEMINI_COOKIE / GOOGLE_COOKIE). Usage here is tracked separately
+# from Antigravity (agy).
+render_gemini_web() {
+	command -v python3 >/dev/null 2>&1 || return 0
+	local out status plan p5 r5 pw rw overage_on overage_rem err_msg
+	out=$(TIMEOUT="$TIMEOUT" python3 - <<'PY' 2>/dev/null
+import glob, json, os, re, sqlite3, urllib.error, urllib.parse, urllib.request
+
+timeout = int(os.environ.get("TIMEOUT", "20"))
+authuser = (os.environ.get("GOOGLE_AUTHUSER", "0") or "0").strip()
+prefix = f"/u/{authuser}" if authuser.isdigit() else ""
+default_sig = "2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg="
+ua = "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0"
+
+def load_cookies():
+	raw = (os.environ.get("GEMINI_COOKIE") or os.environ.get("GOOGLE_COOKIE") or "").strip()
+	if raw:
+		d = {}
+		for part in raw.split(";"):
+			if "=" in part:
+				k, v = part.split("=", 1)
+				d[k.strip()] = v.strip()
+		return d, True
+	profiles = sorted(
+		glob.glob(os.path.expanduser("~/.mozilla/firefox/*/cookies.sqlite")),
+		key=os.path.getmtime, reverse=True,
+	)
+	fallback = {}
+	for db in profiles:
+		try:
+			con = sqlite3.connect(f"file:{db}?mode=ro&immutable=1", uri=True)
+			# Order by host length ascending so gemini.google.com host cookies
+			# (OSID, __Secure-OSID) take precedence and are never overwritten by
+			# unrelated Google subdomains.
+			rows = con.execute(
+				"select host, name, value from moz_cookies "
+				"where host in ('.google.com', 'google.com', 'gemini.google.com', '.gemini.google.com') "
+				"order by length(host) asc"
+			).fetchall()
+			con.close()
+			if not rows:
+				continue
+			d = {n: v for _, n, v in rows}
+			has_google = any(k in d for k in ("SAPISID", "__Secure-1PSID", "SID"))
+			has_gemini = any(k in d for k in ("OSID", "__Secure-OSID"))
+			if has_google and has_gemini:
+				return d, True
+			if has_google and not fallback:
+				fallback = d
+		except Exception:
+			pass
+	return fallback, False
+
+cookies, has_gemini = load_cookies()
+if not cookies or not any(k in cookies for k in ("SAPISID", "__Secure-1PSID", "SID")):
+	print(json.dumps({"state": "no_session"}))
+	raise SystemExit(0)
+if not has_gemini:
+	print(json.dumps({"state": "no_gemini_session"}))
+	raise SystemExit(0)
+
+ck_header = "; ".join(f"{k}={v}" for k, v in cookies.items())
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+	def redirect_request(self, req, fp, code, msg, headers, newurl):
+		return None
+
+opener = urllib.request.build_opener(NoRedirect)
+
+def fetch_usage(sig):
+	qs = urllib.parse.urlencode({
+		"query_signature": sig,
+		"variables": json.dumps({
+			"includeUsageLimits": True,
+			"g1Request": {"entrypoints": []},
+			"workspaceRequest": {"recommendationsForSurfaceRequests": []},
+		}, separators=(",", ":")),
+	})
+	url = f"https://gemini.google.com{prefix}/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery?{qs}"
+	req = urllib.request.Request(url, headers={
+		"Cookie": ck_header,
+		"Accept": "application/json",
+		"User-Agent": ua,
+		"Referer": f"https://gemini.google.com{prefix}/usage",
+	})
+	try:
+		with opener.open(req, timeout=timeout) as r:
+			return r.status, r.read().decode("utf-8", "ignore"), ""
+	except urllib.error.HTTPError as e:
+		loc = e.headers.get("Location", "") if e.headers else ""
+		return e.code, e.read().decode("utf-8", "ignore"), loc
+	except Exception as e:
+		return 0, str(e), ""
+
+def discover_sig():
+	try:
+		req = urllib.request.Request(f"https://gemini.google.com{prefix}/usage", headers={
+			"Cookie": ck_header,
+			"User-Agent": ua,
+			"Accept-Language": "en-US,en;q=0.9",
+		})
+		with opener.open(req, timeout=timeout) as r:
+			html = r.read().decode("utf-8", "ignore")
+		m = re.search(r'(https://www\.gstatic\.com/[^"\']+/assets/)islands-[^"\']+\.js', html)
+		if not m:
+			return None
+		base_url = m.group(1)
+		islands_js = urllib.request.urlopen(m.group(0), timeout=timeout).read().decode("utf-8", "ignore")
+		um = re.search(r'usage\.ts["\']\s*:\s*\(\)\s*=>\s*import\([`"\']\./([^`"\']+\.js)[`"\']\)', islands_js)
+		if not um:
+			return None
+		usage_js = urllib.request.urlopen(base_url + um.group(1), timeout=timeout).read().decode("utf-8", "ignore")
+		chunks = re.findall(r'[`"\']\./([^`"\']+\.js)[`"\']', usage_js)
+		# Prefer UsagePageSurface and shared chunks; skip heavy runtime/vendor bundles.
+		ordered = [c for c in chunks if c.startswith("UsagePageSurface")] + [
+			c for c in chunks if not c.startswith(("UsagePageSurface", "vendor-", "rolldown-", "app-core-"))
+		]
+		for ch in ordered:
+			cjs = urllib.request.urlopen(base_url + ch, timeout=timeout).read().decode("utf-8", "ignore")
+			sm = re.search(r'id\s*:\s*[`"\']([^`"\']+)[`"\'].{0,120}?name\s*:\s*[`"\']UsagePageQuery[`"\']', cjs)
+			if sm:
+				return sm.group(1)
+	except Exception:
+		pass
+	return None
+
+def parse_response(body):
+	try:
+		parsed = json.loads(body)
+	except Exception:
+		try:
+			parsed, _ = json.JSONDecoder().raw_decode(body.lstrip())
+		except Exception:
+			return None, None
+	chunks = parsed if isinstance(parsed, list) else [parsed]
+	viewer = None
+	errs = []
+	for ch in chunks:
+		if not isinstance(ch, dict):
+			continue
+		if ch.get("errors"):
+			errs.extend(ch["errors"])
+		v = (ch.get("data") or {}).get("viewer")
+		if isinstance(v, dict) and viewer is None:
+			viewer = v
+	return viewer, errs
+
+code, body, loc = fetch_usage(default_sig)
+viewer, errs = parse_response(body) if code == 200 else (None, None)
+
+# If the persisted GraphQL query signature rotated, pull the fresh one from
+# gemini.google.com/usage's JS bundle and retry once.
+if code in (400, 404, 500) or (code == 200 and viewer is None and errs):
+	fresh = discover_sig()
+	if fresh and fresh != default_sig:
+		code, body, loc = fetch_usage(fresh)
+		viewer, errs = parse_response(body) if code == 200 else (None, None)
+
+if code in (301, 302, 303, 307, 401) or "accounts.google.com" in loc:
+	print(json.dumps({"state": "auth_error", "code": code}))
+	raise SystemExit(0)
+
+if code != 200:
+	msg = body.strip().splitlines()[0][:140] if body else ""
+	print(json.dumps({"state": "error", "code": code, "error": msg or f"HTTP {code}"}))
+	raise SystemExit(0)
+
+if not viewer:
+	emsg = "; ".join(e.get("message", "") for e in (errs or []) if isinstance(e, dict) and e.get("message"))
+	print(json.dumps({"state": "error", "code": code, "error": emsg or "missing viewer payload"}))
+	raise SystemExit(0)
+
+status_obj = viewer.get("status") or {}
+gates = status_obj.get("featureGates") or {}
+usage_wrap = viewer.get("if_can_see_usage_limits") or {}
+info = (usage_wrap.get("rpcs") or {}).get("getUsageInfo")
+if not isinstance(info, dict):
+	reason = status_obj.get("rejectionReason")
+	if gates.get("canSeeUsageLimits") is False:
+		print(json.dumps({"state": "unavailable", "reason": reason or "usage limits not exposed for this account"}))
+	else:
+		print(json.dumps({"state": "error", "code": code, "error": reason or "getUsageInfo missing from response"}))
+	raise SystemExit(0)
+
+def fmt_pct(frac):
+	if not isinstance(frac, (int, float)) or frac < 0:
+		return ""
+	val = round(frac * 100.0, 1)
+	return str(int(val)) if val == int(val) else f"{val:.1f}"
+
+pools = {p.get("poolType"): p for p in (info.get("pools") or []) if isinstance(p, dict) and p.get("poolType")}
+p5 = pools.get("GXU_FIVE_HOURLY") or {}
+pw = pools.get("GXU_WEEKLY") or {}
+ov = pools.get("OVERAGE_CREDITS") or {}
+
+tier_raw = info.get("subscriptionTier") or ""
+tier_map = {
+	"FREE": "Free",
+	"TIER0": "Free",
+	"TIER_PLUS": "Google AI Plus",
+	"PLUS": "Google AI Plus",
+	"TIER1": "Google AI Pro",
+	"TIER2": "Google AI Ultra",
+}
+
+print(json.dumps({
+	"state": "ok",
+	"plan": tier_map.get(tier_raw, tier_raw),
+	"five_hour_pct": fmt_pct(p5.get("percentageUsed")),
+	"five_hour_reset": (p5.get("gxu") or {}).get("windowRefreshesAt") or "",
+	"weekly_pct": fmt_pct(pw.get("percentageUsed")),
+	"weekly_reset": (pw.get("gxu") or {}).get("windowRefreshesAt") or "",
+	"overage_enabled": bool(info.get("useOverageAiCredits")),
+	"overage_remaining": str(ov.get("remainingCredits")) if ov.get("remainingCredits") is not None else "",
+}))
+PY
+)
+	[ -n "$out" ] || return 0
+	status=$(jq -r '.state // empty' <<<"$out" 2>/dev/null)
+	if [ "$status" = "no_session" ] || [ "$status" = "no_gemini_session" ]; then
+		[ "${COSTS_VERBOSE:-0}" = 1 ] || return 0
+		header "Google - Gemini (web)"
+		note "no Gemini web session - open gemini.google.com in Firefox"
+		return 0
+	fi
+
+	header "Google - Gemini (web)"
+	if [ "$status" = "auth_error" ]; then
+		mark_useful
+		field status "session expired - log in at gemini.google.com in Firefox"
+		return 0
+	fi
+	if [ "$status" = "unavailable" ]; then
+		field status "$(jq -r '.reason // "usage limits unavailable"' <<<"$out" 2>/dev/null)"
+		return 0
+	fi
+	if [ "$status" != "ok" ]; then
+		mark_useful
+		err_msg=$(jq -r '"HTTP \(.code // 0): \(.error // "unknown error")"' <<<"$out" 2>/dev/null)
+		field status "internal GraphQL failed ($err_msg) - endpoint may have changed"
+		note "check https://gemini.google.com/usage"
+		return 0
+	fi
+
+	plan=$(jq -r '.plan // empty' <<<"$out")
+	p5=$(jq -r '.five_hour_pct // empty' <<<"$out")
+	r5=$(jq -r '.five_hour_reset // empty' <<<"$out")
+	pw=$(jq -r '.weekly_pct // empty' <<<"$out")
+	rw=$(jq -r '.weekly_reset // empty' <<<"$out")
+	overage_on=$(jq -r '.overage_enabled // false' <<<"$out")
+	overage_rem=$(jq -r '.overage_remaining // empty' <<<"$out")
+
+	[ -n "$plan" ] && field "Plan" "$plan"
+	[ -n "$p5" ] && field "5h limit" "$(pct "$p5") used${r5:+  resets $(iso "$r5")}"
+	[ -n "$pw" ] && field "weekly" "$(pct "$pw") used${rw:+  resets $(iso "$rw")}"
+	if [ -n "$overage_rem" ]; then
+		field "AI credits" "$overage_rem remaining (overage $([ "$overage_on" = true ] && printf on || printf off))"
+	elif [ "$overage_on" = true ]; then
+		field "AI credits" "overage enabled"
+	fi
+}
+
 # Google Flow credits and reset time via Flow's internal clients6 RPC, using
 # the Google session cookies from the newest Firefox profile (or GOOGLE_COOKIE).
 # If the internal RPC fails or changes shape while a Google session is present,
@@ -942,7 +1209,7 @@ render_google_api() {
 	fi
 }
 
-render_google() { render_google_flow; render_google_one; render_google_api; }
+render_google() { render_gemini_web; render_google_flow; render_google_one; render_google_api; }
 
 render_one() {
 	case "$1" in
@@ -958,6 +1225,7 @@ render_one() {
 		credits)         render_anthropic_credits;;
 		codex)      render_codex;;
 		agy)        render_agy;;
+		gemini-web) render_gemini_web;;
 		flow)       render_google_flow;;
 		google-one) render_google_one;;
 		google-api) render_google_api;;
@@ -978,6 +1246,7 @@ job_label() {
 		credits)         printf 'Anthropic credits';;
 		codex)           printf 'Codex';;
 		agy)             printf 'Antigravity';;
+		gemini-web)      printf 'Gemini (web)';;
 		flow)            printf 'Google Flow';;
 		google-one)      printf 'Google One';;
 		google-api)      printf 'Gemini API';;
@@ -991,7 +1260,7 @@ job_label() {
 render_all() {
 	# one job per section: it keeps the console requests overlapping everything
 	# else, and lets a section with no data be dropped on its own
-	local order="openrouter opencode zai minimax claude anthropic-key credits anthropic-spend codex agy flow google-one google-api"
+	local order="openrouter opencode zai minimax claude anthropic-key credits anthropic-spend codex agy gemini-web flow google-one google-api"
 	local d n total=0 hidden=""
 
 	# sequential fallback (or COSTS_SEQUENTIAL=1) streams every section
@@ -1051,9 +1320,11 @@ canonical() {
 		claude|anthropic)    printf 'anthropic';;
 		codex|openai)        printf 'codex';;
 		agy|antigravity)     printf 'agy';;
+		gemini|gemini-web|gweb) printf 'gemini-web';;
 		flow|google-flow)    printf 'flow';;
 		g1|one|google-one)   printf 'google-one';;
-		gemini|google)       printf 'google';;
+		gemini-api|google-api) printf 'google-api';;
+		google)              printf 'google';;
 		credits)             printf 'credits';;
 		*)                   printf '?%s' "$1";;
 	esac
