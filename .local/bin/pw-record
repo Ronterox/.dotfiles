@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Wrapper for PipeWire < 1.0.5 where pw-record/pw-cat rejects --raw
+# (stdin/stdout "-" is already raw PCM). Auto-passes --raw through once
+# PipeWire is upgraded to a version that supports it.
+set -eu
+
+real_bin="/usr/bin/$(basename "$0")"
+help_out="$("$real_bin" --help 2>&1 || true)"
+
+if [[ "$help_out" != *"--raw"* ]]; then
+    args=()
+    for arg in "$@"; do
+        [[ "$arg" == "--raw" ]] && continue
+        args+=("$arg")
+    done
+    exec "$real_bin" ${args[@]+"${args[@]}"}
+fi
+
+exec "$real_bin" "$@"
