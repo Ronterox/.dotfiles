@@ -119,3 +119,6 @@ export PATH="$PATH:/home/rontero/.lmstudio/bin"
 
 # Added by Antigravity CLI installer
 export PATH="/home/rontero/.local/bin:$PATH"
+
+# NLTK: keep downloads out of ~/nltk_data (the folder must exist for nltk to choose it)
+export NLTK_DATA="$HOME/.cache/nltk_data"
