@@ -2,7 +2,7 @@
 # aiplugs - switch MCP servers on for one AI CLI session, without touching config files.
 #
 #   aiplugs list                                   show the plugins defined below
-#   aiplugs flavor CMD [ARGS...]                   print claude|codex|opencode, or fail if unsupported
+#   aiplugs flavor CMD [ARGS...]                   print claude|codex|opencode|agy, or fail if unsupported
 #   aiplugs [-p NAME[,NAME...]]... [-n] [--] CMD [ARGS...]
 #   AIPLUGS=playwright aiplugs CMD [ARGS...]       same, plugins from the environment
 #
@@ -14,6 +14,7 @@
 #   codex*              -c mcp_servers.NAME.<key>=<toml>
 #   opencode*, ocm      OPENCODE_CONFIG_CONTENT=<json> + --standalone
 #                       (the shared background service ignores a client's env)
+#   agy*                --add-dir <cache-dir> (each with .agents/mcp_config.json)
 # Leading VAR=value words in CMD are exported (VAR=~/x expands ~), so "HTTPS_PROXY=... clother-native" works.
 # With no plugins selected, CMD runs untouched.
 set -euo pipefail
@@ -60,6 +61,7 @@ flavor_of() {
         claude*|clother*) echo claude ;;
         codex*) echo codex ;;
         opencode*|ocm) echo opencode ;;
+        agy*) echo agy ;;
         *) return 1 ;;
     esac
 }
@@ -126,7 +128,7 @@ main() {
 
     if ((${#plugs[@]})); then
         local flavor specs=()
-        flavor=$(flavor_of "${cmd[0]}") || die "don't know how to add MCP servers to '${cmd[0]}' (supported: claude*, clother*, codex*, opencode*, ocm)"
+        flavor=$(flavor_of "${cmd[0]}") || die "don't know how to add MCP servers to '${cmd[0]}' (supported: claude*, clother*, codex*, opencode*, ocm, agy*)"
         for n in "${plugs[@]}"; do
             specs+=("$(jq -n --arg n "$n" --argjson s "$(plugin_spec "$n")" '{($n): $s}')")
         done
@@ -158,6 +160,21 @@ main() {
                 export OPENCODE_CONFIG_CONTENT=$oc
                 env_words+=("OPENCODE_CONFIG_CONTENT=$oc")
                 inject=(--standalone)
+                ;;
+            agy)
+                local cache=${XDG_CACHE_HOME:-$HOME/.cache}/aiplugs/agy dir cfg
+                for n in "${plugs[@]}"; do
+                    dir=$cache/$n
+                    if ! $dry; then
+                        mkdir -p "$dir/.agents"
+                        cfg=$dir/.agents/mcp_config.json
+                        jq --arg n "$n" '{mcpServers: {($n): (.[$n] |
+                            if .url then {serverUrl: .url}
+                            else {command, args} + (if .env == {} then {} else {env} end) end)}}' \
+                            <<< "$all" > "$cfg.tmp.$$" && mv "$cfg.tmp.$$" "$cfg"
+                    fi
+                    inject+=(--add-dir "$dir")
+                done
                 ;;
         esac
         # Flags go right after the program so they bind to it, not to a prompt or subcommand.
