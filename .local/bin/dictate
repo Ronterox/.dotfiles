@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # dictate — speak, get text. Records from PhoneMic (see `phonemic`) or the
-# default mic, transcribes with whisper.cpp, prints it and copies it.
+# default mic, transcribes locally by default, prints the text and copies it.
 #
 #   dictate              record until Ctrl+C, then transcribe
-#   dictate --live       text appears after every pause (model stays loaded)
+#   dictate --live       text appears after each pause
 #   dictate -f FILE      transcribe an existing audio file
-#   dictate -t | -s      use the turbo / small model this time
-#   dictate default model turbo|small    remember a model
+#   dictate -t | -s | --base   use the local turbo / small / base model this time
+#   dictate --live --cpu      keep live transcription off the GPU
+#   dictate default model turbo|small|base    remember a model
+#   dictate default live-model base|small|turbo|inherit  override the model for live input
+#   dictate default live-device cpu|gpu  choose local live processing
 #   dictate default lang es|en|auto      remember a language
 #   dictate words [add|rm|edit] …        your vocabulary (names, jargon)
 
@@ -17,10 +20,12 @@ WORDS_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/dictate/words"   # one term per li
 LAST="${XDG_CACHE_HOME:-$HOME/.cache}/dictate/last.wav"   # re-run: dictate -f <this>
 HF="https://huggingface.co"
 declare -A MODEL_FILE=(
+    [base]=ggml-base-q8_0.bin
     [small]=ggml-small-q8_0.bin
     [turbo]=ggml-large-v3-turbo-q8_0.bin
 )
 declare -A MODEL_URL=(
+    [base]="$HF/ggerganov/whisper.cpp/resolve/main/ggml-base-q8_0.bin"
     [small]="$HF/ggerganov/whisper.cpp/resolve/main/ggml-small-q8_0.bin"
     [turbo]="$HF/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin"
 )
@@ -69,7 +74,9 @@ pick_source() {
 
 # Raw s16le mono 16 kHz from the mic on stdout.
 record_raw() {
-    parec -d "$1" --raw --format=s16le --channels=1 --rate=16000 --latency-msec=50 2>/dev/null
+    # This runs in a pipeline. Replace the subshell so the mic stops on Ctrl+C
+    # and on Linux also if the parent shell is killed without running its traps.
+    exec "${CHILD[@]}" parec -d "$1" --raw --format=s16le --channels=1 --rate=16000 --latency-msec=50
 }
 
 # Live level meter on stderr while passing audio through unchanged.
@@ -181,13 +188,13 @@ whisper_args() {
 
 transcribe_file() {
     local wav=$1 text log
+    info "transcribing with $MODEL_NAME ($LANG_CODE)…"
     log=$(mktemp)
     whisper_args
-    info "transcribing with $MODEL_NAME ($LANG_CODE)…"
     text=$(whisper-cli "${W_ARGS[@]}" -np -f "$wav" 2>"$log") || { cat "$log" >&2; rm -f "$log"; die "whisper-cli failed"; }
     rm -f "$log"
     text=$(clean_text <<<"$text")
-    [ -n "$text" ] || die "No speech recognized."
+    [ -n "$text" ] || { info "No speech recognized."; return 1; }
     printf '%s\n' "$text"
     if copy_clip <<<"$text"; then info "(copied to clipboard)"; fi
 }
@@ -212,7 +219,7 @@ mode_record() {
 }
 
 mode_file() {
-    local tmp=""
+    local tmp="" status=0
     [ -f "$1" ] || die "No such file: $1"
     case "${1,,}" in
         *.wav) ;;
@@ -221,49 +228,89 @@ mode_file() {
             ffmpeg -loglevel error -y -i "$1" -ar 16000 -ac 1 -c:a pcm_s16le "$tmp" || die "ffmpeg could not read $1"
             set -- "$tmp" ;;
     esac
-    transcribe_file "$1"
+    transcribe_file "$1" || status=$?
     [ -z "$tmp" ] || rm -f "$tmp"
+    return "$status"
 }
 
-# Live: keep the model loaded in whisper-server, cut the mic stream at pauses,
-# and send each phrase to it as soon as you stop talking.
-mode_live() {
-    local tmp src port pid all
+start_local_server() {
+    local tmp=$1
+    command -v setsid >/dev/null || die "--live needs setsid (util-linux)."
     command -v whisper-server >/dev/null || die "--live needs whisper-server (built with whisper.cpp)."
-    command -v python3 >/dev/null || die "--live needs python3."
-    tmp=$(mktemp -d)
-    src=$(pick_source)
     port=$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
     whisper_args
-    # The server decodes greedily by default; beam search like whisper-cli is
-    # noticeably better on mumbled speech and costs little on a GPU.
-    whisper-server "${W_ARGS[@]}" -bs 5 -bo 5 --host 127.0.0.1 --port "$port" >"$tmp/server.log" 2>&1 &
-    pid=$!
-    # shellcheck disable=SC2064 # expand $pid now: it is local
-    trap "kill $pid 2>/dev/null" EXIT
-    info "loading $MODEL_NAME…"
-    until curl -fs -o /dev/null "http://127.0.0.1:$port/"; do
-        kill -0 "$pid" 2>/dev/null || { tail -5 "$tmp/server.log" >&2; die "whisper-server failed to start."; }
+    local -a server_env=()
+    if [ "$LIVE_DEVICE" = cpu ]; then
+        # Hide CUDA from both the encoder and the VAD backend. Bound the
+        # compute threads even if OpenMP would otherwise use every core.
+        server_env=(env CUDA_VISIBLE_DEVICES=-1 OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1)
+        W_ARGS+=(-ng -t 2 -bs 1 -bo 1 -nf)
+    elif [ "$MODEL_NAME" != turbo ]; then
+        W_ARGS+=(-t 1 -bs 1 -bo 1 -nf)
+    else
+        W_ARGS+=(-bs 5 -bo 5)
+    fi
+    # Whisper installs its own SIGINT handler. Keep it outside the terminal's
+    # process group until the worker has finished transcribing the final audio.
+    setsid "${CHILD[@]}" nice -n 10 "${server_env[@]}" whisper-server "${W_ARGS[@]}" --host 127.0.0.1 --port "$port" >"$tmp/server.log" 2>&1 &
+    SERVER_PID=$!
+    info "loading $MODEL_NAME ($LIVE_DEVICE)…"
+    until curl -q --noproxy 127.0.0.1 -fs -o /dev/null "http://127.0.0.1:$port/"; do
+        kill -0 "$SERVER_PID" 2>/dev/null || { tail -5 "$tmp/server.log" >&2; die "whisper-server failed to start."; }
         sleep 0.2
     done
-    info "🎙  live on ${B}${src}${R}${D} · $MODEL_NAME · $LANG_CODE — pause to get text, Ctrl+C to finish"
-    live_py >"$tmp/live.py"
-    trap ':' INT
-    record_raw "$src" | python3 -I -u "$tmp/live.py" "$port" "$tmp" "$LANG_CODE"
-    trap - INT
-    all=$(paste -sd' ' "$tmp/all.txt" 2>/dev/null)
-    rm -rf "$tmp"
-    printf '\r\e[K' >&2
-    if [ -n "$all" ] && copy_clip <<<"$all"; then info "(whole session copied to clipboard)"; fi
 }
 
-# Phrase splitter for --live: reads raw mic audio on stdin, prints each phrase's
-# text on stdout as soon as whisper-server returns it, and logs it to all.txt.
-live_py() {
+cleanup_live() {
+    local i
+    if [ -n "$SERVER_PID" ] && kill -TERM "$SERVER_PID" 2>/dev/null; then
+        for ((i=0; i<20; i++)); do
+            kill -0 "$SERVER_PID" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill -KILL "$SERVER_PID" 2>/dev/null || :
+        wait "$SERVER_PID" 2>/dev/null || :
+    fi
+    rm -rf -- "$LIVE_TMP"
+}
+
+mode_live() {
+    local tmp src port="" all status
+    command -v python3 >/dev/null || die "--live needs python3."
+    tmp=$(mktemp -d) || die "Cannot create live session directory."
+    LIVE_TMP=$tmp SERVER_PID=""
+    trap cleanup_live EXIT
+    src=$(pick_source)
+    start_local_server "$tmp"
+    info "🎙  live on ${B}${src}${R}${D} · $MODEL_NAME · $LANG_CODE — pause to get text, Ctrl+C to finish"
+    transcriber_py >"$tmp/live.py"
+    trap ':' INT
+    record_raw "$src" | python3 -I -u "$tmp/live.py" "$port" "$tmp" "$LANG_CODE" "$LIVE_DEVICE"
+    # Ctrl+C normally interrupts parec. Report transcription failures.
+    local -a codes=("${PIPESTATUS[@]}")
+    status=$(( ${codes[1]:-0} ))
+    case ${codes[0]} in
+        0 | 130 | 141) ;;
+        *) info "Recording from $src stopped unexpectedly."; status=1 ;;
+    esac
+    trap - INT
+    all=$(paste -sd' ' "$tmp/all.txt" 2>/dev/null)
+    if [ "$status" -ne 0 ] && [ -f "$tmp/server.log" ] && ! kill -0 "$SERVER_PID" 2>/dev/null; then
+        info "Local Whisper server exited unexpectedly."
+        tail -n 5 "$tmp/server.log" >&2
+    fi
+    printf '\r\e[K' >&2
+    if [ -n "$all" ] && copy_clip <<<"$all"; then info "(transcript copied to clipboard)"; fi
+    return "$status"
+}
+
+transcriber_py() {
     cat <<'PY'
 import math, os, queue, re, signal, struct, subprocess, sys, threading, wave
-port, tmp, lang = sys.argv[1], sys.argv[2], sys.argv[3]
+target, tmp, lang = sys.argv[1:4]
+live_device = sys.argv[4]
 signal.signal(signal.SIGINT, signal.SIG_IGN)   # parec ending (EOF) stops us
+
 RATE, FRAME = 16000, 480                        # 30 ms frames
 PRE, END_SIL, MIN_SPEECH, MAX_LEN = 10, 20, 8, 25 * 1000 // 30
 BAD = re.compile(r'^\s*(\[.*\]|\(.*\))\s*$|amara\.org|^\W*(subtítulos|gracias por ver|suscr[ií]bete|thanks for watching)', re.I)
@@ -291,20 +338,38 @@ def worker():
         with wave.open(path, "wb") as w:
             w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE)
             w.writeframes(b"".join(frames))
-        r = subprocess.run(["curl", "-fs", f"http://127.0.0.1:{port}/inference",
-                            "-F", f"file=@{path}", "-F", "response_format=text",
-                            "-F", f"language={lang}"], capture_output=True, text=True)
+        try:
+            options = []
+            if live_device == "cpu":
+                # Whisper uses 50 encoder positions per second. Keep headroom
+                # around the full phrase without padding short pauses to 30 s.
+                positions = math.ceil(len(frames) * FRAME * 50 / RATE)
+                context = min(1500, max(480, positions + 128))
+                options = ["-F", f"audio_ctx={context}"]
+            transcript = subprocess.check_output(
+                ["curl", "-q", "--noproxy", "127.0.0.1", "-fsS", "--max-time", "120",
+                 f"http://127.0.0.1:{target}/inference",
+                 "-F", f"file=@{path}", "-F", "response_format=text",
+                 "-F", f"language={lang}", *options], text=True)
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            if isinstance(exc, subprocess.CalledProcessError):
+                exc = f"Local Whisper request failed (curl error {exc.returncode})."
+            print(f"\r\033[K{exc}", file=sys.stderr, flush=True)
+            os.unlink(path)
+            os._exit(1)  # Stop a blocking mic read too.
         os.unlink(path)
-        lines = [l.strip() for l in r.stdout.splitlines()
+        lines = [l.strip() for l in transcript.splitlines()
                  if l.strip() and not BAD.search(l) and not echo_of_prompt(l)]
+        sys.stderr.write("\r\033[K"); sys.stderr.flush()
         if lines:
             text = " ".join(lines)
-            sys.stderr.write("\r\033[K"); sys.stderr.flush()
             print(text, flush=True)
             out.write(text + "\n"); out.flush()
 
 t = threading.Thread(target=worker); t.start()
-floor, buf, pre, speech, silence = -60.0, [], [], 0, 0
+# Keep the onset if speech begins immediately, before we have a noise estimate.
+levels = [-67.0, -67.0]
+buf, pre, speech, silence = [], [], 0, 0
 while True:
     chunk = sys.stdin.buffer.read(FRAME * 2)
     if len(chunk) < FRAME * 2:
@@ -312,23 +377,31 @@ while True:
     s = struct.unpack(f"<{FRAME}h", chunk)
     rms = math.sqrt(sum(x * x for x in s) / FRAME)
     db = 20 * math.log10(rms / 32768) if rms > 0 else -90
-    if not buf:                               # track the room's noise floor
-        floor = 0.95 * floor + 0.05 * db if db < floor + 6 else floor
-    talking = db > max(floor + 10, -55)
+    # Estimate the room level even during speech. A fixed starting threshold
+    # can mistake a steady fan for one never-ending phrase. The quietest
+    # fifth of the last second follows the background between syllables.
+    levels = (levels + [db])[-34:]
+    floor = sorted(levels)[len(levels) // 5]
+    talking = db > max(floor + 7, -60)
     if buf:
         buf.append(chunk)
         speech += talking
         silence = 0 if talking else silence + 1
         if silence >= END_SIL or len(buf) >= MAX_LEN:
+            sys.stderr.write("\r\033[K")
             if speech >= MIN_SPEECH:
+                sys.stderr.write("  transcribing…")
                 jobs.put(buf)
+            sys.stderr.flush()
+            pre = buf[-PRE:]
             buf, speech, silence = [], 0, 0
     elif talking:
         buf, speech, silence = pre + [chunk], 1, 0
     else:
         pre = (pre + [chunk])[-PRE:]
-    if buf:
-        sys.stderr.write("\r  \033[31m●\033[0m hearing you…"); sys.stderr.flush()
+    if buf and (len(buf) == len(pre) + 1 or len(buf) % 8 == 0):
+        sys.stderr.write(f"\r\033[K  \033[31m●\033[0m hearing you… {len(buf) * FRAME / RATE:.1f}s")
+        sys.stderr.flush()
 if buf and speech >= MIN_SPEECH:
     jobs.put(buf)
 jobs.put(None); t.join()
@@ -336,30 +409,38 @@ PY
 }
 
 usage() {
-    sed -n '2,12s/^# \{0,1\}//p' "$0"
+    sed -n '2,/^$/{s/^# \{0,1\}//p;}' "$0"
     cat <<EOF
 
 Options:
-  -t, --turbo       large-v3-turbo (most accurate)     -s, --small   small (fastest)
+  -t, --turbo       large-v3-turbo     -s, --small   small     --base   base
+  --cpu, --gpu      select local live processing for --live
   -l, --lang LANG   spoken language: es, en, auto, …   -f, --file FILE
   --prompt TEXT     names/jargon to spell right        --live
   -d, --device SRC  input source (default: PhoneMic if running, else default mic)
   --no-copy         don't copy the result to the clipboard
   --no-words        ignore your vocabulary (dictate words) this time
 
-Now: model=${MODEL_NAME} lang=${LANG_CODE} models in $(models_dir)
+Live input (--live) uses the live model. --base, -s or -t overrides either default.
+Now: model=${MODEL_NAME} live-model=${LIVE_MODEL} live-device=${LIVE_DEVICE} lang=${LANG_CODE}
+Local models in $(models_dir)
 EOF
 }
 
 # ---------------------------------------------------------------- main
 MODEL_NAME=$(conf_get model); MODEL_NAME=${MODEL_NAME:-turbo}
+LIVE_MODEL=$(conf_get live-model); LIVE_MODEL=${LIVE_MODEL:-inherit}
+LIVE_DEVICE=$(conf_get live-device); LIVE_DEVICE=${LIVE_DEVICE:-gpu}
 LANG_CODE=$(conf_get lang); LANG_CODE=${LANG_CODE:-es}
 SOURCE="" PROMPT="" COPY=1 MODE=record FILE="" USE_WORDS=1
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        -t | --turbo) MODEL_NAME=turbo ;;
-        -s | --small) MODEL_NAME=small ;;
+        --base) MODEL_NAME=base LIVE_MODEL=base ;;
+        --cpu) LIVE_DEVICE=cpu ;;
+        --gpu) LIVE_DEVICE=gpu ;;
+        -t | --turbo) MODEL_NAME=turbo LIVE_MODEL=turbo ;;
+        -s | --small) MODEL_NAME=small LIVE_MODEL=small ;;
         -l | --lang) LANG_CODE=${2:?--lang needs a value}; shift ;;
         -f | --file) MODE=file FILE=${2:?--file needs a path}; shift ;;
         -d | --device) SOURCE=${2:?--device needs a source}; shift ;;
@@ -371,14 +452,19 @@ while [ $# -gt 0 ]; do
         -h | --help) usage; exit 0 ;;
         default)
             case "${2:-}:${3:-}" in
-                model:small | model:turbo | lang:?*) conf_set "$2" "$3"; info "default $2 = $3"; exit 0 ;;
-                *) die "usage: dictate default model small|turbo  |  dictate default lang LANG" ;;
+                model:base | model:small | model:turbo | lang:?* | \
+                live-model:base | live-model:small | live-model:turbo | live-model:inherit | live-device:cpu | live-device:gpu)
+                    conf_set "$2" "$3" || die "Cannot save defaults."
+                    info "default $2 = $3"
+                    exit 0 ;;
+                *) die "usage: dictate default model base|small|turbo  |  dictate default live-model base|small|turbo|inherit  |  dictate default live-device cpu|gpu  |  dictate default lang LANG" ;;
             esac ;;
         *) die "Unknown option: $1 (see dictate --help)" ;;
     esac
     shift
 done
 
+if [ "$MODE" = live ] && [ "$LIVE_MODEL" != inherit ]; then MODEL_NAME=$LIVE_MODEL; fi
 build_prompt
 command -v whisper-cli >/dev/null || die "whisper-cli not found (build whisper.cpp and put it on PATH)."
 DIR=$(models_dir)
@@ -388,8 +474,10 @@ VAD_PATH="$DIR/$VAD_FILE"
 [ -f "$VAD_PATH" ] || fetch "The voice-activity model (stops made-up text in silence)" "$VAD_URL" "$VAD_PATH" ||
     info "continuing without VAD"
 
+CHILD=()
+if command -v setpriv >/dev/null; then CHILD=(setpriv --pdeathsig TERM); fi
 case $MODE in
     record) command -v parec >/dev/null || die "parec not found (install pulseaudio-utils)."; mode_record ;;
     file) mode_file "$FILE" ;;
-    live) mode_live ;;
+    live) command -v parec >/dev/null || die "parec not found (install pulseaudio-utils)."; mode_live ;;
 esac
