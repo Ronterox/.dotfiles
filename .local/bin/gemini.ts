@@ -93,6 +93,10 @@ type Options = {
   browser: boolean;
   /** Internal (API recovery): print only the answer to this question. */
   answerTo?: string;
+  /** "rid,rcid" of the answer to continue from (skips one lookup per follow-up). */
+  parent?: string;
+  /** Internal: wait for this chat's title, then update the caches and exit. */
+  titleFor?: string;
   cookieSource?: string;
   logSink?: (msg: string) => void;
 };
@@ -167,7 +171,11 @@ Output:
   -m, --markdown      Answers as markdown source instead of plain text
   -P, --pretty        Render markdown in the terminal (glow, else mq-view;
                       override with GEMINI_RENDERER="cmd args")
-      --chat-file F   After the call, write "id<TAB>title" of the chat to F
+      --chat-file F   After the call, write "id<TAB>title" of the chat to F (web
+                      API: then "<TAB>rid<TAB>rcid", for --parent; a new chat's
+                      title is the question until a background helper fills it in)
+      --parent R,C    Continue from answer rid R / rcid C (from --chat-file)
+                      instead of looking the chat's latest turn up
 
 Web API (everything goes straight to Gemini's web endpoints, no browser; if
 that fails, the browser takes over, with a warning when Google changed the format):
@@ -270,6 +278,8 @@ function parseArgs(argv: string[]): Options {
       case "-m": case "--markdown": opts.markdown = true; break;
       case "-P": case "--pretty": opts.pretty = opts.markdown = true; break;
       case "--chat-file": opts.chatFile = argv[++i] ?? usage(1); break;
+      case "--parent": opts.parent = argv[++i] ?? usage(1); break;
+      case "--title-for": opts.titleFor = argv[++i] ?? usage(1); break;
       case "--browser": opts.browser = true; break;
       case "--": parts.push(...argv.slice(i + 1)); i = argv.length; break;
       case "--serve": opts.serve = true; break;
@@ -282,7 +292,7 @@ function parseArgs(argv: string[]): Options {
     }
   }
   opts.question = parts.join(" ").trim();
-  if (!opts.question && !opts.login && !opts.reseed && !opts.list && !opts.search && !opts.serve && !opts.stopServer && !opts.clearCache && !opts.status && !opts.transcript && !opts.delete.length) {
+  if (!opts.question && !opts.login && !opts.reseed && !opts.list && !opts.search && !opts.serve && !opts.stopServer && !opts.clearCache && !opts.status && !opts.transcript && !opts.delete.length && !opts.titleFor) {
     if (!process.stdin.isTTY) opts.question = readFileSync(0, "utf8").trim();
     if (!opts.question && !opts.session && !opts.last) usage(1);
   }
@@ -789,10 +799,14 @@ async function currentChat(page: any, waitMs: number): Promise<{ id: string; tit
 }
 
 /** --chat-file: tell a wrapper which chat it is in, as "id<TAB>title". */
-function writeChatFile(opts: Options, chat: { id?: string; title?: string } | null | undefined): void {
+/** "id<TAB>title[<TAB>rid<TAB>rcid]": rid/rcid (web API only) let the next
+ *  question continue the chat without looking its latest turn up (--parent). */
+function writeChatFile(opts: Options, chat: { id?: string; title?: string; rid?: string; rcid?: string } | null | undefined): void {
   if (!opts.chatFile || !chat?.id) return;
   try {
-    writeFileSync(opts.chatFile, `${chat.id}\t${(chat.title ?? "").replace(/[\t\n]+/g, " ")}\n`);
+    const fields = [chat.id, (chat.title ?? "").replace(/[\t\n]+/g, " ")];
+    if (chat.rid && chat.rcid) fields.push(chat.rid, chat.rcid);
+    writeFileSync(opts.chatFile, `${fields.join("\t")}\n`);
   } catch (err: any) {
     warn(`could not write --chat-file: ${err?.message ?? err}`);
   }
@@ -2084,7 +2098,8 @@ function apiFault(stage: "start" | "sent" | "read", chatId = ""): void {
 
 type ApiCookie = { name: string; value: string; host: string };
 type ApiJar = Map<string, ApiCookie>;
-type ApiSession = { jar: ApiJar; at: string; bl: string; fsid: string; hl: string; reqid: number };
+/** `cached`: the tokens came from api-state.json, not a fresh app page. */
+type ApiSession = { jar: ApiJar; at: string; bl: string; fsid: string; hl: string; reqid: number; cached?: boolean };
 
 /** Google cookies of the Chromium profile, decrypted. Never logged. */
 function apiCookies(profile: string): ApiJar {
@@ -2210,6 +2225,47 @@ async function apiInit(jar: ApiJar): Promise<ApiSession> {
   return { jar, at, bl, fsid, hl: grab("TuX5cc") || "en", reqid: 10_000 + Math.floor(Math.random() * 90_000) };
 }
 
+/* Loading the app page for its tokens costs ~0.5s per call, so they are kept
+ * in api-state.json (0600, in the 0700 cache dir) for GEMINI_TOKEN_TTL_MIN
+ * minutes (default 60, 0 disables), tied to the signed-in account. A request
+ * refused with cached tokens refreshes them and is tried once more. */
+const API_TOKEN_TTL_MS = Number(process.env.GEMINI_TOKEN_TTL_MIN ?? 60) * 60_000;
+
+function apiAccount(jar: ApiJar): string {
+  const sid = [...jar.values()].find((c) => c.name === "__Secure-1PSID")?.value ?? "";
+  return createHash("sha256").update(sid).digest("hex").slice(0, 16);
+}
+
+function saveApiTokens(s: ApiSession): void {
+  if (API_TOKEN_TTL_MS <= 0) return;
+  writeApiState({ tokens: { at: s.at, bl: s.bl, fsid: s.fsid, hl: s.hl, account: apiAccount(s.jar), savedAt: Date.now() } });
+}
+
+/** A session from cached tokens when they are fresh, else from the app page. */
+async function apiSession(jar: ApiJar): Promise<ApiSession> {
+  const t = readApiState().tokens;
+  if (t && API_TOKEN_TTL_MS > 0 && t.account === apiAccount(jar) && Date.now() - t.savedAt < API_TOKEN_TTL_MS) {
+    return { jar, at: t.at, bl: t.bl, fsid: t.fsid, hl: t.hl, reqid: 10_000 + Math.floor(Math.random() * 90_000), cached: true };
+  }
+  const s = await apiInit(jar);
+  saveApiTokens(s);
+  return s;
+}
+
+/** Run `fn`; if it fails before Gemini has anything (sentTo unset) while the
+ *  tokens are cached, reload them from the app page and run it once more. */
+async function apiFreshRetry<T>(s: ApiSession, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err: any) {
+    if (!s.cached || !(err instanceof ApiFail) || err.sentTo || (err.kind !== "auth" && err.kind !== "format")) throw err;
+    writeApiState({ tokens: undefined });
+    Object.assign(s, await apiInit(s.jar), { cached: false });
+    saveApiTokens(s);
+    return fn();
+  }
+}
+
 /** Replies are ")]}'" then length-prefixed JSON chunks: "<n>\n<json>", with
  *  n counted in UTF-16 units from the newline on (as JS string lengths are). */
 class ApiFrames {
@@ -2280,7 +2336,11 @@ const nextReqid = (s: ApiSession) => (s.reqid += 100_000);
 const sameText = (a: string, b: string) => a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
 
 /** One batchexecute RPC; returns its decoded payload. */
-async function apiBatch(s: ApiSession, rpcid: string, payload: unknown): Promise<any> {
+function apiBatch(s: ApiSession, rpcid: string, payload: unknown): Promise<any> {
+  return apiFreshRetry(s, () => apiBatchOnce(s, rpcid, payload));
+}
+
+async function apiBatchOnce(s: ApiSession, rpcid: string, payload: unknown): Promise<any> {
   const params = new URLSearchParams({ rpcids: rpcid, "source-path": "/app", hl: s.hl, _reqid: String(nextReqid(s)), rt: "c", bl: s.bl, "f.sid": s.fsid });
   const res = await apiFetch(
     s.jar,
@@ -2391,18 +2451,22 @@ async function apiGenerate(
   inner[68] = 1;
   inner[79] = 1;
   inner[80] = 1;
-  const params = new URLSearchParams({ hl: s.hl, _reqid: String(nextReqid(s)), rt: "c", bl: s.bl, "f.sid": s.fsid });
-  const res = await apiFetch(
-    s.jar,
-    `${ORIGIN}/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?${params}`,
-    {
-      method: "POST",
-      headers: { "X-Same-Domain": "1", "x-goog-ext-525005358-jspb": `["${uuid}",1]` },
-      body: new URLSearchParams({ at: s.at, "f.req": JSON.stringify([null, JSON.stringify(inner)]) }),
-    },
-    timeoutMs
-  );
-  if (res.status !== 200) throw new ApiFail("format", `the question was refused with HTTP ${res.status}`);
+  // A refused question never reached Gemini, so it may be sent again.
+  const res = await apiFreshRetry(s, async () => {
+    const params = new URLSearchParams({ hl: s.hl, _reqid: String(nextReqid(s)), rt: "c", bl: s.bl, "f.sid": s.fsid });
+    const res = await apiFetch(
+      s.jar,
+      `${ORIGIN}/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?${params}`,
+      {
+        method: "POST",
+        headers: { "X-Same-Domain": "1", "x-goog-ext-525005358-jspb": `["${uuid}",1]` },
+        body: new URLSearchParams({ at: s.at, "f.req": JSON.stringify([null, JSON.stringify(inner)]) }),
+      },
+      timeoutMs
+    );
+    if (res.status !== 200) throw new ApiFail("format", `the question was refused with HTTP ${res.status}`);
+    return res;
+  });
   trace(`question accepted (HTTP 200) in ${Date.now() - t0}ms`);
 
   // From here on Gemini may have the question: every failure says where.
@@ -2520,7 +2584,8 @@ async function apiReadAnswer(s: ApiSession, cid: string, question: string, waitM
   }
 }
 
-type ApiState = { lastOk?: number; lastFailure?: { at: number; reason: string } };
+type ApiTokens = { at: string; bl: string; fsid: string; hl: string; account: string; savedAt: number };
+type ApiState = { lastOk?: number; lastFailure?: { at: number; reason: string }; tokens?: ApiTokens };
 
 function readApiState(): ApiState {
   try {
@@ -2534,7 +2599,7 @@ function writeApiState(patch: ApiState): void {
   try {
     mkdirSync(CACHE_DIR, { recursive: true, mode: 0o700 });
     const tmp = `${API_STATE}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ ...readApiState(), ...patch }));
+    writeFileSync(tmp, JSON.stringify({ ...readApiState(), ...patch }), { mode: 0o600 });
     renameSync(tmp, API_STATE);
   } catch {}
 }
@@ -2833,7 +2898,7 @@ async function apiTranscript(s: ApiSession, cid: string, view: (md: string) => s
 /** --delete: delete each named chat through the web API (the browser path has
  *  no delete), confirming it is gone. Stops at the first failure. */
 async function runDelete(opts: Options, t0: number): Promise<number> {
-  const s = await apiInit(apiCookies(opts.profile)).catch((err: any) => {
+  const s = await apiSession(apiCookies(opts.profile)).catch((err: any) => {
     throw new Error(`could not reach Gemini's web API: ${err?.message ?? err}`);
   });
   log(opts, `web API ready in ${Date.now() - t0}ms`);
@@ -2850,6 +2915,36 @@ async function runDelete(opts: Options, t0: number): Promise<number> {
     console.log(`deleted ${id}${title ? `  ${title}` : ""}`);
   }
   log(opts, `done in ${Date.now() - t0}ms total (web API)`);
+  return 0;
+}
+
+function provisionalTitle(question: string): string {
+  const t = question.replace(/\s+/g, " ").trim();
+  return t.length > 40 ? `${t.slice(0, 39)}…` : t;
+}
+
+function spawnTitleHelper(opts: Options, id: string): void {
+  try {
+    const args = [process.execPath, Bun.main, "--title-for", id, "-p", opts.profile];
+    if (opts.chatFile) args.push("--chat-file", opts.chatFile);
+    Bun.spawn(args, { stdin: "ignore", stdout: "ignore", stderr: "ignore", detached: true } as any).unref();
+  } catch {}
+}
+
+/** --title-for: poll a new chat's title, cache it, and update --chat-file if it
+ *  still points at this chat (the REPL may have moved on). */
+async function runTitleHelper(opts: Options): Promise<number> {
+  const id = opts.titleFor!;
+  const s = await apiSession(apiCookies(opts.profile));
+  const title = await apiChatTitle(s, `c_${id}`, 10_000);
+  if (!title) return 1;
+  upsertSessionCache({ id, title, url: `${ORIGIN}/app/${id}` });
+  if (opts.chatFile) {
+    try {
+      const fields = readFileSync(opts.chatFile, "utf8").replace(/\n$/, "").split("\t");
+      if (fields[0] === id) writeChatFile(opts, { id, title, rid: fields[2], rcid: fields[3] });
+    } catch {}
+  }
   return 0;
 }
 
@@ -2874,8 +2969,8 @@ async function runViaApi(opts: Options, t0: number): Promise<number | null> {
   };
   try {
     apiFault("start");
-    s = await apiInit(apiCookies(opts.profile));
-    log(opts, `web API ready in ${Date.now() - t0}ms`);
+    s = await apiSession(apiCookies(opts.profile));
+    log(opts, `web API ready in ${Date.now() - t0}ms${s.cached ? " (cached tokens)" : ""}`);
 
     if (opts.list || opts.search) {
       log(opts, "loading chat list");
@@ -2915,8 +3010,9 @@ async function runViaApi(opts: Options, t0: number): Promise<number | null> {
     }
 
     printer = makePrinter(opts);
-    const meta = target ? await apiLatestTurn(s, target) : [];
-    if (target) log(opts, `continuing ${target}`);
+    const [prid, prcid] = (opts.parent ?? "").split(",");
+    const meta = !target ? [] : prid && prcid ? [target, prid, prcid] : await apiLatestTurn(s, target);
+    if (target) log(opts, `continuing ${target}${prid && prcid ? " (from --parent)" : ""}`);
     const generate = async (m: string[]) => {
       const wait = waitStatus(opts);
       try {
@@ -2945,7 +3041,18 @@ async function runViaApi(opts: Options, t0: number): Promise<number | null> {
 
     const newId = r.cid.replace(/^c_/, "");
     const url = `${ORIGIN}/app/${newId}`;
-    if (opts.chatFile && newId) writeChatFile(opts, { id: newId, title: await chatTitle(newId, target ? 0 : 3_000) });
+    if (opts.chatFile && newId) {
+      const chat = { id: newId, rid: r.rid, rcid: r.rcid };
+      const cached = readSessionCache().find((c) => c.id === newId)?.title;
+      if (cached || target) {
+        writeChatFile(opts, { ...chat, title: cached || (await chatTitle(newId)) });
+      } else {
+        // A new chat's title takes a moment to exist: show the question for
+        // now and let a detached helper put the real title in place.
+        writeChatFile(opts, { ...chat, title: provisionalTitle(opts.question) });
+        spawnTitleHelper(opts, newId);
+      }
+    }
     if (opts.json) {
       const answer = view(r.answer);
       console.log(JSON.stringify({ ok: !r.error, question: opts.question, answer, error: r.error, ms: Date.now() - t0, chars: answer.length, url, images: saved, via: "api" }, null, 2));
@@ -3547,6 +3654,7 @@ async function main(): Promise<number> {
   initColor(opts.color);
 
   if (opts.serve) return serve(opts);
+  if (opts.titleFor) return runTitleHelper(opts);
   if (opts.login) return login(opts);
   if (opts.stopServer) {
     await stopServer(opts);

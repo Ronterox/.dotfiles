@@ -29,17 +29,22 @@ NC=$(tput sgr0)
 # The chat this prompt talks to. Empty id: the next message starts a new chat.
 session_id=""
 session_title=""
+# rid,rcid of the last answer: lets the next question skip a lookup.
+session_parent=""
 
 # gemini.ts reports the chat each call ended up in ("id<TAB>title") here.
 chat_file=$(mktemp "${TMPDIR:-/tmp}/gemini-chat.XXXXXX")
 trap 'rm -f "$chat_file"' EXIT
 
+# Re-read before every prompt: a background helper fills in new chats' titles.
 load-chat() {
-	local id title
-	IFS=$'\t' read -r id title < "$chat_file" || return 0
+	local id title rid rcid
+	session_parent=""
+	IFS=$'\t' read -r id title rid rcid < "$chat_file" || return 0
 	[[ -n $id ]] || return 0
 	session_id=$id
 	session_title=${title:-$id}
+	[[ -n $rid && -n $rcid ]] && session_parent="$rid,$rcid"
 }
 
 short-title() {
@@ -62,7 +67,7 @@ prompt-line() {
 }
 
 figlet "Gemini" | lolcat
-while set-window-title && IFS= read -rp "$(prompt-line)" prompt; do
+while load-chat && set-window-title && IFS= read -rp "$(prompt-line)" prompt; do
 	while IFS= read -r -t 0.01 next_line; do
 		prompt+=$'\n'"$next_line"
 	done
@@ -77,7 +82,8 @@ while set-window-title && IFS= read -rp "$(prompt-line)" prompt; do
 		gemini.ts --list -v
 		;;
 	/new)
-		session_id="" session_title=""
+		session_id="" session_title="" session_parent=""
+		: > "$chat_file"
 		echo "${DIM}the next message starts a new chat${NC}"
 		;;
 	/resume)
@@ -94,7 +100,7 @@ while set-window-title && IFS= read -rp "$(prompt-line)" prompt; do
 		del=()
 		while read -r id _; do
 			[[ -n $id ]] && del+=(--delete "$id")
-			[[ $id == "$session_id" ]] && session_id="" session_title=""
+			[[ $id == "$session_id" ]] && session_id="" session_title="" session_parent="" && : > "$chat_file"
 		done <<<"$picks"
 		((${#del[@]})) && gemini.ts "${del[@]}"
 		;;
@@ -115,6 +121,7 @@ while set-window-title && IFS= read -rp "$(prompt-line)" prompt; do
 	*)
 		args=(--pretty -v --chat-file "$chat_file")
 		[[ -n $session_id ]] && args+=(--session "$session_id")
+		[[ -n $session_id && -n $session_parent ]] && args+=(--parent "$session_parent")
 		: > "$chat_file"
 		gemini.ts "${args[@]}" -- "$prompt"
 		load-chat
