@@ -7,6 +7,10 @@
 #   dictate -f FILE      transcribe an existing audio file
 #   dictate -t | -s | --base   use the local turbo / small / base model this time
 #   dictate --live --cpu      keep live transcription off the GPU
+#   dictate --online     use Groq Whisper Large V3 Turbo for this run
+#   dictate --local      use whisper.cpp for this run
+#   dictate key          save a Groq API key (hidden input)
+#   dictate default backend local|online  remember a backend
 #   dictate default model turbo|small|base    remember a model
 #   dictate default live-model base|small|turbo|inherit  override the model for live input
 #   dictate default live-device cpu|gpu  choose local live processing
@@ -16,6 +20,7 @@
 set -uo pipefail
 
 CONF="${XDG_CONFIG_HOME:-$HOME/.config}/dictate/defaults"
+KEY_FILE="${CONF%/*}/groq.key"
 WORDS_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/dictate/words"   # one term per line
 LAST="${XDG_CACHE_HOME:-$HOME/.cache}/dictate/last.wav"   # re-run: dictate -f <this>
 HF="https://huggingface.co"
@@ -42,6 +47,21 @@ conf_get() { [ -f "$CONF" ] && sed -n "s/^$1=//p" "$CONF" | tail -n1; }
 conf_set() {
     mkdir -p "$(dirname "$CONF")"
     { [ -f "$CONF" ] && grep -v "^$1=" "$CONF"; echo "$1=$2"; } >"$CONF.tmp" && mv "$CONF.tmp" "$CONF"
+}
+
+save_key() {
+    local key tmp
+    info "Create a free-tier key at https://console.groq.com/keys"
+    read -rs -p "Groq API key: " key || die "No key entered."
+    printf '\n' >&2
+    [[ "$key" =~ ^[[:alnum:]_-]+$ ]] || die "Invalid key. Paste just the key."
+    mkdir -p "${KEY_FILE%/*}" || die "Cannot create config directory."
+    tmp=$(mktemp "$KEY_FILE.XXXXXX") || die "Cannot create key file."
+    if ! printf '%s\n' "$key" >"$tmp" || ! mv -fT "$tmp" "$KEY_FILE"; then
+        rm -f "$tmp"
+        die "Cannot save key."
+    fi
+    info "Saved $KEY_FILE (owner only). GROQ_API_KEY takes precedence."
 }
 
 models_dir() {
@@ -189,10 +209,14 @@ whisper_args() {
 transcribe_file() {
     local wav=$1 text log
     info "transcribing with $MODEL_NAME ($LANG_CODE)…"
-    log=$(mktemp)
-    whisper_args
-    text=$(whisper-cli "${W_ARGS[@]}" -np -f "$wav" 2>"$log") || { cat "$log" >&2; rm -f "$log"; die "whisper-cli failed"; }
-    rm -f "$log"
+    if [ "$BACKEND" = online ]; then
+        text=$(transcriber_py | GROQ_API_KEY="$KEY" python3 -I - file "$wav" "$LANG_CODE" "$PROMPT") || return 1
+    else
+        log=$(mktemp)
+        whisper_args
+        text=$(whisper-cli "${W_ARGS[@]}" -np -f "$wav" 2>"$log") || { cat "$log" >&2; rm -f "$log"; die "whisper-cli failed"; }
+        rm -f "$log"
+    fi
     text=$(clean_text <<<"$text")
     [ -n "$text" ] || { info "No speech recognized."; return 1; }
     printf '%s\n' "$text"
@@ -233,6 +257,7 @@ mode_file() {
     return "$status"
 }
 
+# Only the local backend needs a persistent whisper.cpp server.
 start_local_server() {
     local tmp=$1
     command -v setsid >/dev/null || die "--live needs setsid (util-linux)."
@@ -281,11 +306,11 @@ mode_live() {
     LIVE_TMP=$tmp SERVER_PID=""
     trap cleanup_live EXIT
     src=$(pick_source)
-    start_local_server "$tmp"
+    if [ "$BACKEND" = local ]; then start_local_server "$tmp"; else port=online; fi
     info "🎙  live on ${B}${src}${R}${D} · $MODEL_NAME · $LANG_CODE — pause to get text, Ctrl+C to finish"
     transcriber_py >"$tmp/live.py"
     trap ':' INT
-    record_raw "$src" | python3 -I -u "$tmp/live.py" "$port" "$tmp" "$LANG_CODE" "$LIVE_DEVICE"
+    record_raw "$src" | GROQ_API_KEY="${KEY:-}" python3 -I -u "$tmp/live.py" "$port" "$tmp" "$LANG_CODE" "$PROMPT" "$LIVE_DEVICE"
     # Ctrl+C normally interrupts parec. Report transcription failures.
     local -a codes=("${PIPESTATUS[@]}")
     status=$(( ${codes[1]:-0} ))
@@ -304,11 +329,56 @@ mode_live() {
     return "$status"
 }
 
+# File and live requests use the same Groq client. Local live mode uses
+# the same phrase splitter but sends audio only to the loopback server.
 transcriber_py() {
     cat <<'PY'
-import math, os, queue, re, signal, struct, subprocess, sys, threading, wave
-target, tmp, lang = sys.argv[1:4]
-live_device = sys.argv[4]
+import json, math, os, queue, re, signal, struct, subprocess, sys, threading, wave
+target, path_or_dir, lang, prompt = sys.argv[1:5]
+key = os.environ.pop("GROQ_API_KEY", "")
+
+def groq_transcribe(path):
+    if os.path.getsize(path) > 25_000_000:
+        raise RuntimeError("Audio exceeds Groq's 25 MB free limit. Use --local or split the file.")
+    # Keep credentials off the command line and suppress user curl defaults.
+    quoted = path.replace('\\', '\\\\').replace('"', '\\"')
+    cmd = ["curl", "-q", "-sS", "--connect-timeout", "10", "--max-time", "120",
+           "-H", "@-", "-w", "%{http_code}", "https://api.groq.com/openai/v1/audio/transcriptions",
+           "-F", f'file=@"{quoted}";filename=audio.wav;type=audio/wav',
+           "-F", "model=whisper-large-v3-turbo", "-F", "response_format=json"]
+    if lang != "auto":
+        cmd.extend(["--form-string", f"language={lang}"])
+    if prompt:
+        cmd.extend(["--form-string", f"prompt={prompt}"])
+    result = subprocess.run(cmd, input=f"Authorization: Bearer {key}\n",
+                            stdout=subprocess.PIPE, text=True)
+    if result.returncode:
+        raise RuntimeError("Groq upload failed. Check your connection or use --local.")
+    body, status = result.stdout[:-3], result.stdout[-3:]
+    if status in ("401", "403"):
+        raise RuntimeError("Groq denied access. Check GROQ_API_KEY or run 'dictate key'.")
+    if status == "429":
+        raise RuntimeError("Groq rate limit reached. Try later or use --local.")
+    if status != "200":
+        raise RuntimeError(f"Groq transcription failed (HTTP {status}).")
+    try:
+        text = json.loads(body)["text"]
+        if isinstance(text, str):
+            return text
+    except (ValueError, KeyError, TypeError):
+        pass
+    raise RuntimeError("Unexpected Groq transcription response.")
+
+if target == "file":
+    try:
+        print(groq_transcribe(path_or_dir))
+    except (OSError, RuntimeError) as exc:
+        sys.exit(str(exc))
+    sys.exit(0)
+
+# Live: read raw mic audio, split at pauses, print phrases and log to all.txt.
+tmp = path_or_dir
+live_device = sys.argv[5]
 signal.signal(signal.SIGINT, signal.SIG_IGN)   # parec ending (EOF) stops us
 
 RATE, FRAME = 16000, 480                        # 30 ms frames
@@ -339,18 +409,21 @@ def worker():
             w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE)
             w.writeframes(b"".join(frames))
         try:
-            options = []
-            if live_device == "cpu":
-                # Whisper uses 50 encoder positions per second. Keep headroom
-                # around the full phrase without padding short pauses to 30 s.
-                positions = math.ceil(len(frames) * FRAME * 50 / RATE)
-                context = min(1500, max(480, positions + 128))
-                options = ["-F", f"audio_ctx={context}"]
-            transcript = subprocess.check_output(
-                ["curl", "-q", "--noproxy", "127.0.0.1", "-fsS", "--max-time", "120",
-                 f"http://127.0.0.1:{target}/inference",
-                 "-F", f"file=@{path}", "-F", "response_format=text",
-                 "-F", f"language={lang}", *options], text=True)
+            if target == "online":
+                transcript = groq_transcribe(path)
+            else:
+                options = []
+                if live_device == "cpu":
+                    # Whisper uses 50 encoder positions per second. Keep headroom
+                    # around the full phrase without padding short pauses to 30 s.
+                    positions = math.ceil(len(frames) * FRAME * 50 / RATE)
+                    context = min(1500, max(480, positions + 128))
+                    options = ["-F", f"audio_ctx={context}"]
+                transcript = subprocess.check_output(
+                    ["curl", "-q", "--noproxy", "127.0.0.1", "-fsS", "--max-time", "120",
+                     f"http://127.0.0.1:{target}/inference",
+                     "-F", f"file=@{path}", "-F", "response_format=text",
+                     "-F", f"language={lang}", *options], text=True)
         except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
             if isinstance(exc, subprocess.CalledProcessError):
                 exc = f"Local Whisper request failed (curl error {exc.returncode})."
@@ -421,13 +494,18 @@ Options:
   --no-copy         don't copy the result to the clipboard
   --no-words        ignore your vocabulary (dictate words) this time
 
+Online sends audio, --prompt and vocabulary to Groq. Use --no-words to omit vocabulary.
+Set GROQ_API_KEY or run 'dictate key'. Free tier: 25 MB per file, one request per live phrase.
+Local model flags and defaults apply only to whisper.cpp.
+
 Live input (--live) uses the live model. --base, -s or -t overrides either default.
-Now: model=${MODEL_NAME} live-model=${LIVE_MODEL} live-device=${LIVE_DEVICE} lang=${LANG_CODE}
+Now: backend=${BACKEND} model=${MODEL_NAME} live-model=${LIVE_MODEL} live-device=${LIVE_DEVICE} lang=${LANG_CODE}
 Local models in $(models_dir)
 EOF
 }
 
 # ---------------------------------------------------------------- main
+BACKEND=$(conf_get backend); BACKEND=${BACKEND:-local}
 MODEL_NAME=$(conf_get model); MODEL_NAME=${MODEL_NAME:-turbo}
 LIVE_MODEL=$(conf_get live-model); LIVE_MODEL=${LIVE_MODEL:-inherit}
 LIVE_DEVICE=$(conf_get live-device); LIVE_DEVICE=${LIVE_DEVICE:-gpu}
@@ -436,6 +514,9 @@ SOURCE="" PROMPT="" COPY=1 MODE=record FILE="" USE_WORDS=1
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --online) BACKEND=online ;;
+        --local) BACKEND=local ;;
+        key) save_key; exit ;;
         --base) MODEL_NAME=base LIVE_MODEL=base ;;
         --cpu) LIVE_DEVICE=cpu ;;
         --gpu) LIVE_DEVICE=gpu ;;
@@ -452,12 +533,13 @@ while [ $# -gt 0 ]; do
         -h | --help) usage; exit 0 ;;
         default)
             case "${2:-}:${3:-}" in
-                model:base | model:small | model:turbo | lang:?* | \
+                backend:local | backend:online | model:base | model:small | model:turbo | lang:?* | \
                 live-model:base | live-model:small | live-model:turbo | live-model:inherit | live-device:cpu | live-device:gpu)
                     conf_set "$2" "$3" || die "Cannot save defaults."
                     info "default $2 = $3"
+                    if [ "$2:$3" = backend:online ]; then info "All callers, including --live, will send audio and prompts to Groq."; fi
                     exit 0 ;;
-                *) die "usage: dictate default model base|small|turbo  |  dictate default live-model base|small|turbo|inherit  |  dictate default live-device cpu|gpu  |  dictate default lang LANG" ;;
+                *) die "usage: dictate default backend local|online  |  dictate default model base|small|turbo  |  dictate default live-model base|small|turbo|inherit  |  dictate default live-device cpu|gpu  |  dictate default lang LANG" ;;
             esac ;;
         *) die "Unknown option: $1 (see dictate --help)" ;;
     esac
@@ -466,13 +548,25 @@ done
 
 if [ "$MODE" = live ] && [ "$LIVE_MODEL" != inherit ]; then MODEL_NAME=$LIVE_MODEL; fi
 build_prompt
-command -v whisper-cli >/dev/null || die "whisper-cli not found (build whisper.cpp and put it on PATH)."
-DIR=$(models_dir)
-MODEL_PATH="$DIR/${MODEL_FILE[$MODEL_NAME]}"
-VAD_PATH="$DIR/$VAD_FILE"
-[ -f "$MODEL_PATH" ] || fetch "Model '$MODEL_NAME'" "${MODEL_URL[$MODEL_NAME]}" "$MODEL_PATH" || die "No model."
-[ -f "$VAD_PATH" ] || fetch "The voice-activity model (stops made-up text in silence)" "$VAD_URL" "$VAD_PATH" ||
-    info "continuing without VAD"
+if [ "$BACKEND" = online ]; then
+    command -v python3 >/dev/null || die "--online needs python3."
+    command -v curl >/dev/null || die "--online needs curl."
+    KEY=${GROQ_API_KEY:-}
+    unset GROQ_API_KEY
+    if [ -z "$KEY" ] && [ -r "$KEY_FILE" ]; then KEY=$(<"$KEY_FILE"); fi
+    [[ "$KEY" =~ ^[[:alnum:]_-]+$ ]] || die "Run 'dictate key' or set GROQ_API_KEY (https://console.groq.com/keys)."
+    MODEL_NAME="Groq Whisper Large V3 Turbo"
+elif [ "$BACKEND" = local ]; then
+    command -v whisper-cli >/dev/null || die "whisper-cli not found (build whisper.cpp and put it on PATH)."
+    DIR=$(models_dir)
+    MODEL_PATH="$DIR/${MODEL_FILE[$MODEL_NAME]}"
+    VAD_PATH="$DIR/$VAD_FILE"
+    [ -f "$MODEL_PATH" ] || fetch "Model '$MODEL_NAME'" "${MODEL_URL[$MODEL_NAME]}" "$MODEL_PATH" || die "No model."
+    [ -f "$VAD_PATH" ] || fetch "The voice-activity model (stops made-up text in silence)" "$VAD_URL" "$VAD_PATH" ||
+        info "continuing without VAD"
+else
+    die "Invalid backend. Run 'dictate default backend local' to reset."
+fi
 
 CHILD=()
 if command -v setpriv >/dev/null; then CHILD=(setpriv --pdeathsig TERM); fi
