@@ -390,9 +390,15 @@ phone_wifi_ip() {
 setup_wifi() {
     local c addr ip code pair
     c=$(choose "How should we connect over Wi-Fi?" \
+        "Scan a QR code with the phone (no cable, nothing to type)" \
         "Plug in the USB cable once, then go wireless (works on any Android 11+)" \
         "Pair with no cable at all (Wireless debugging + pairing code)")
     if [ "$c" = 1 ]; then
+        "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/phone-wireless" || die "Run 'phonemic wifi' again to try another way."
+        SERIAL=$(adb_list | awk -F'\t' '$2 == "device" && $1 ~ /:|\._tcp$/ {print $1; exit}') TRANSPORT=wifi
+        return
+    fi
+    if [ "$c" = 2 ]; then
         TRANSPORT=usb
         wait_for_phone
         ip=$(phone_wifi_ip "$SERIAL")
@@ -424,7 +430,7 @@ setup_wifi() {
     mkdir -p "$CONF_DIR" && echo "$addr" >"$LAST_WIFI"
     SERIAL=$addr TRANSPORT=wifi
     ok "Wireless connection to $addr (remembered for next time)"
-    [ "$c" = 1 ] && hint "You can unplug the cable now."
+    [ "$c" = 2 ] && hint "You can unplug the cable now."
 }
 
 # ---------------------------------------------------------------- virtual mic
