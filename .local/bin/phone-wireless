@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# phone-wireless — connect an Android phone to adb over Wi-Fi by scanning a QR code.
+#
+# How it works: the QR holds a random name and password. The phone scans it and
+# announces that name on the network (mDNS); adb finds it there and pairs. That
+# is only needed once per phone: after it, turning on Wireless debugging in the
+# phone is enough. Needs Android 11+, adb 30+ and qrencode.
+#
+# Shares the connection with phonemic and phonevid, and with anything using adb.
+
+# Reuse phonemic's helpers: ui, adb install, remembered phone.
+# shellcheck source=phonemic
+source "$(dirname "$(readlink -f "$0")")/phonemic" || exit 1
+
+PAIR=_adb-tls-pairing CONNECT=_adb-tls-connect
+WAIT=${PHONE_WIRELESS_WAIT:-300}   # seconds the QR stays on screen
+
+usage() {
+    cat <<USAGE
+${B}phone-wireless${R}         connect the phone; shows a QR code if it was never paired
+${B}phone-wireless new${R}     show the QR code anyway, to pair another phone
+${B}phone-wireless off${R}     disconnect the Wi-Fi phones
+USAGE
+}
+
+# "name<TAB>ip:port" of what phones announce now. $1: the kind of service.
+# adb looks by itself; avahi helps when adb can't.
+services() {
+    local found
+    found=$("$ADB" mdns services 2>/dev/null | awk -F'\t' -v kind="$1" 'index($2, kind) { print $1 "\t" $3 }')
+    if [ -z "$found" ] && command -v avahi-browse >/dev/null; then
+        found=$(timeout 3 avahi-browse -rtp "$1._tcp" 2>/dev/null |
+            awk -F';' '$1 == "=" && $3 == "IPv4" { print $4 "\t" $8 ":" $9 }')
+    fi
+    [ -z "$found" ] || sort -u <<<"$found"
+}
+
+# Address of the service called $2.
+address_of() { services "$1" | awk -F'\t' -v name="$2" '$1 == name { print $2; exit }'; }
+
+wifi_phones() {
+    local serial state
+    while IFS=$'\t' read -r serial state; do
+        [ "$state" = device ] && is_wifi_serial "$serial" && echo "$serial"
+    done < <(adb_list)
+    return 0
+}
+
+# Says who is connected and remembers its address for phonemic and phonevid.
+connected() {
+    local serial=$1 addr=${2:-} model
+    [[ $serial == *._tcp ]] && [ -z "$addr" ] && addr=$(address_of "$CONNECT" "${serial%%.*}")
+    [[ $serial == *._tcp ]] || addr=$serial
+    [ -n "$addr" ] && mkdir -p "$CONF_DIR" && echo "$addr" >"$LAST_WIFI"
+    model=$("$ADB" -s "$serial" shell getprop ro.product.model </dev/null 2>/dev/null | tr -d '\r')
+    ok "Connected over Wi-Fi: ${B}${model:-phone}${R} ${D}${addr:-$serial}${R}"
+}
+
+# A paired phone with Wireless debugging on. adb connects to it alone, but not always.
+connect_paired() {
+    local name addr
+    reconnect_wifi
+    while IFS=$'\t' read -r name addr; do
+        [ -n "$(wifi_phones)" ] && return 0
+        timeout 5 "$ADB" connect "$addr" </dev/null >/dev/null 2>&1
+    done < <(services "$CONNECT")
+    [ -n "$(wifi_phones)" ]
+}
+
+# After pairing. $1: the phone's name on the network, $2: its IP.
+wait_connection() {
+    local i serial addr
+    for i in $(seq 1 20); do
+        serial=$(wifi_phones | grep -F -e "$1" -e "$2:" | head -n1)
+        if [ -n "$serial" ]; then connected "$serial"; return 0; fi
+        # Its own chance first: connecting by hand too would leave the phone twice in the list.
+        if [ "$i" -gt 6 ]; then
+            addr=$(address_of "$CONNECT" "$1")
+            [ -n "$addr" ] && timeout 5 "$ADB" connect "$addr" </dev/null >/dev/null 2>&1
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
+random() { LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c "$1"; }
+
+pair_qr() {
+    local name password addr said guid before now start=$SECONDS hinted=0
+    command -v qrencode >/dev/null || { detect_pm; warn "qrencode draws the QR code, and it's not installed."
+        ask_yn "Install it?" y && pm_install qrencode || die "Install qrencode and run this again."; }
+    ensure_pair_adb || die "Wireless pairing needs adb 30 or newer."
+    name="studio-$(random 10)" password=$(random 12)
+    before=$(wifi_phones)
+
+    say ""
+    qrencode -t ANSIUTF8 -m 2 "WIFI:T:ADB;S:$name;P:$password;;"
+    say ""
+    say "  On the phone, in the same Wi-Fi as this PC:"
+    say "  Developer options → ${B}Wireless debugging${R} → ${B}Pair device with QR code${R}, and scan."
+    hint "Already paired before? Then just turn Wireless debugging on."
+
+    while [ $((SECONDS - start)) -lt "$WAIT" ]; do
+        addr=$(address_of "$PAIR" "$name")
+        if [ -n "$addr" ]; then
+            say "  Scanned. Pairing…"
+            said=$("$ADB" pair "$addr" "$password" </dev/null 2>&1)
+            grep -q 'Successfully paired' <<<"$said" || die "Pairing failed: $said"
+            guid=$(sed -n 's/.*guid=\([^]]*\)\].*/\1/p' <<<"$said")
+            ok "Paired. You won't need the QR code again with this phone."
+            wait_connection "${guid:-$addr}" "${addr%:*}" && return 0
+            die "Paired, but the phone didn't connect. Turn Wireless debugging off and on, and run: phone-wireless"
+        fi
+        # An old friend that came back on its own
+        now=$(wifi_phones | grep -vxF -- "${before:-none}" | head -n1)
+        if [ -n "$now" ]; then connected "$now"; return 0; fi
+        if [ $hinted = 0 ] && [ $((SECONDS - start)) -gt 45 ]; then
+            hinted=1
+            hint "Scanned and nothing happens? The phone and the PC can't see each other: the same Wi-Fi (not"
+            hint "a guest one), no VPN in the phone, and UDP port 5353 open in the PC's firewall."
+        fi
+        sleep 0.5
+    done
+    die "Nobody scanned it. Run phone-wireless again for a new code."
+}
+
+phone_wireless() {
+    local serial
+    case "${1:-}" in
+        -h | --help | help) usage; return ;;
+        "" | new | off) ;;
+        *) die "Unknown command: $1 (see phone-wireless --help)" ;;
+    esac
+    find_adb || { detect_pm; ensure_adb; } || die "adb is needed."
+    "$ADB" start-server >/dev/null 2>&1
+    case "${1:-}" in
+        new) pair_qr ;;
+        off) for serial in $(wifi_phones); do "$ADB" disconnect "$serial" >/dev/null && ok "Disconnected $serial"; done ;;
+        *)
+            serial=$(wifi_phones | head -n1)
+            if [ -z "$serial" ] && connect_paired; then serial=$(wifi_phones | head -n1); fi
+            if [ -n "$serial" ]; then connected "$serial"; else pair_qr; fi ;;
+    esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then phone_wireless "$@"; fi
