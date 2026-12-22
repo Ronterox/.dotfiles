@@ -158,6 +158,13 @@ copy_clip() {
     else cat >/dev/null; return 1; fi
 }
 
+# Report timing only. Never include a transcript in diagnostic messages.
+trace_input() {
+    if [ "${DIAGNOSE:-0}" = 1 ]; then
+        printf '\r\033[K[%s] %s\n' "$EPOCHREALTIME" "$1" >&2
+    fi
+}
+
 # Keep stdout usable for scripts. Only --type inserts text into other apps.
 setup_typing() {
     if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wtype >/dev/null; then
@@ -204,13 +211,16 @@ paste_tmux() {
 type_at_cursor() {
     local remaining=$1 part delay pane
     if [ "$TYPE_CMD" = wtype ]; then
+        trace_input "inserting via wtype"
         printf '%s' "$remaining" | wtype -
         return
     fi
     if pane=$(focused_tmux_pane); then
+        trace_input "inserting directly into tmux $pane"
         paste_tmux "$pane" "$remaining"
         return
     fi
+    trace_input "inserting via xdotool"
     # X11 temporarily maps characters missing from the keyboard layout.
     # Give the focused app time to read that mapping even under CPU load.
     local LC_ALL=C
@@ -240,6 +250,7 @@ emit_lines() {
             if (( SECONDS < TYPE_AFTER )); then sleep "$((TYPE_AFTER - SECONDS))"; fi
             [ "$stopped" = 0 ] || continue
             type_at_cursor "$prefix$line" || die "Could not type into the focused window."
+            trace_input "insertion complete"
             prefix=" "
         fi
     done
@@ -398,7 +409,7 @@ mode_live() {
     info "🎙  live on ${B}${src}${R}${D} · $MODEL_NAME · $LANG_CODE — pause to get text, Ctrl+C to finish"
     transcriber_py >"$tmp/live.py"
     trap ':' INT
-    record_raw "$src" | GROQ_API_KEY="${KEY:-}" python3 -I -u "$tmp/live.py" "$port" "$tmp" "$LANG_CODE" "$PROMPT" "$LIVE_DEVICE" | emit_lines
+    record_raw "$src" | DICTATE_DIAGNOSE="$DIAGNOSE" GROQ_API_KEY="${KEY:-}" python3 -I -u "$tmp/live.py" "$port" "$tmp" "$LANG_CODE" "$PROMPT" "$LIVE_DEVICE" | emit_lines
     # Ctrl+C normally interrupts parec. Report transcription and typing failures.
     local -a codes=("${PIPESTATUS[@]}")
     status=$(( ${codes[1]:-0} | ${codes[2]:-0} ))
@@ -469,6 +480,39 @@ tmp = path_or_dir
 live_device = sys.argv[5]
 signal.signal(signal.SIGINT, signal.SIG_IGN)   # parec ending (EOF) stops us
 
+# Diagnose slow inference separately from a blocked desktop. This runs
+# independently of the audio loop, including while --type inserts text.
+import time
+diagnose = os.environ.get("DICTATE_DIAGNOSE") == "1"
+def trace(message):
+    if diagnose:
+        print(f"\r\033[K[{time.time():.6f}] {message}", file=sys.stderr, flush=True)
+
+def probe_desktop():
+    import shutil
+    xset = shutil.which("xset") if os.environ.get("DISPLAY") else None
+    while True:
+        before = time.monotonic()
+        if xset:
+            try:
+                subprocess.run([xset, "q"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               check=True, timeout=2)
+            except subprocess.TimeoutExpired:
+                trace("X11 did not respond for 2 seconds")
+            except (OSError, subprocess.CalledProcessError):
+                xset = None
+        delay = time.monotonic() - before
+        if delay >= 0.2:
+            trace(f"desktop probe took {delay:.2f}s")
+        before = time.monotonic()
+        time.sleep(0.25)
+        gap = time.monotonic() - before - 0.25
+        if gap >= 0.2:
+            trace(f"process scheduling delayed {gap:.2f}s")
+
+if diagnose:
+    threading.Thread(target=probe_desktop, daemon=True).start()
+
 RATE, FRAME = 16000, 480                        # 30 ms frames
 PRE, END_SIL, MIN_SPEECH, MAX_LEN = 10, 20, 8, 25 * 1000 // 30
 BAD = re.compile(r'^\s*(\[.*\]|\(.*\))\s*$|amara\.org|^\W*(subtítulos|gracias por ver|suscr[ií]bete|thanks for watching)', re.I)
@@ -496,6 +540,8 @@ def worker():
         with wave.open(path, "wb") as w:
             w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE)
             w.writeframes(b"".join(frames))
+        trace(f"phrase {n}: transcribing {len(frames)*FRAME/RATE:.1f}s of audio")
+        started = time.monotonic()
         try:
             if target == "online":
                 transcript = groq_transcribe(path)
@@ -518,6 +564,7 @@ def worker():
             print(f"\r\033[K{exc}", file=sys.stderr, flush=True)
             os.unlink(path)
             os._exit(1)  # Stop a blocking mic read too.
+        trace(f"phrase {n}: transcription finished in {time.monotonic()-started:.2f}s")
         os.unlink(path)
         lines = [l.strip() for l in transcript.splitlines()
                  if l.strip() and not BAD.search(l) and not echo_of_prompt(l)]
@@ -580,6 +627,7 @@ Options:
   --prompt TEXT     names/jargon to spell right        --live
   -d, --device SRC  input source (default: PhoneMic if running, else default mic)
   --type            insert at the cursor without copying or pressing Enter (tmux, xdotool, wtype)
+  --diagnose        show live timing, insertion method and desktop stalls on stderr
   --no-copy         don't copy the result to the clipboard
   --no-words        ignore your vocabulary (dictate words) this time
 
@@ -599,7 +647,7 @@ MODEL_NAME=$(conf_get model); MODEL_NAME=${MODEL_NAME:-turbo}
 LIVE_MODEL=$(conf_get live-model); LIVE_MODEL=${LIVE_MODEL:-inherit}
 LIVE_DEVICE=$(conf_get live-device); LIVE_DEVICE=${LIVE_DEVICE:-gpu}
 LANG_CODE=$(conf_get lang); LANG_CODE=${LANG_CODE:-es}
-SOURCE="" PROMPT="" COPY=1 MODE=record FILE="" USE_WORDS=1 TYPE=0 TYPE_AFTER=0
+SOURCE="" PROMPT="" COPY=1 MODE=record FILE="" USE_WORDS=1 TYPE=0 TYPE_AFTER=0 DIAGNOSE=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -617,6 +665,7 @@ while [ $# -gt 0 ]; do
         --prompt) PROMPT=${2:?--prompt needs text}; shift ;;
         --live) MODE=live ;;
         --type) TYPE=1 COPY=0 ;;
+        --diagnose) DIAGNOSE=1 ;;
         --no-copy) COPY=0 ;;
         --no-words) USE_WORDS=0 ;;
         words) shift; cmd_words "$@"; exit ;;
