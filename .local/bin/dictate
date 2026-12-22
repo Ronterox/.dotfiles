@@ -3,10 +3,11 @@
 # default mic, transcribes locally by default, prints the text and copies it.
 #
 #   dictate              record until Ctrl+C, then transcribe
+#   dictate --type       type each phrase into the focused field (implies --live for mic)
 #   dictate --live       text appears after each pause
 #   dictate -f FILE      transcribe an existing audio file
 #   dictate -t | -s | --base   use the local turbo / small / base model this time
-#   dictate --live --cpu      keep live transcription off the GPU
+#   dictate --type --cpu      keep live transcription off the GPU
 #   dictate --online     use Groq Whisper Large V3 Turbo for this run
 #   dictate --local      use whisper.cpp for this run
 #   dictate key          save a Groq API key (hidden input)
@@ -157,6 +158,93 @@ copy_clip() {
     else cat >/dev/null; return 1; fi
 }
 
+# Keep stdout usable for scripts. Only --type inserts text into other apps.
+setup_typing() {
+    if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wtype >/dev/null; then
+        TYPE_CMD=wtype
+    elif [ -n "${DISPLAY:-}" ] && command -v xdotool >/dev/null; then
+        TYPE_CMD=xdotool
+    else
+        die "--type needs xdotool on X11 or wtype on Wayland."
+    fi
+    if [ "$MODE" = file ]; then
+        info "Focus the destination field. Typing starts in 3 seconds or when transcription finishes, whichever is later."
+        TYPE_AFTER=$((SECONDS + 3))
+    else
+        info "Focus the destination before speaking. Pause for text, then return here and press Ctrl+C to stop."
+    fi
+}
+
+# Deliver one bracketed paste to a focused tmux client. Match its actual
+# X11 window too, since an attached client can be in a background terminal.
+focused_tmux_pane() {
+    local window pid flags pane mode keys match=""
+    command -v tmux >/dev/null || return 1
+    window=$(xdotool getactivewindow 2>/dev/null) || return 1
+    [[ $window =~ ^[1-9][0-9]*$ ]] || return 1
+    while read -r pid flags pane mode keys; do
+        [[ ,$flags, = *,focused,* && $mode = 0 && $keys = root ]] || continue
+        [[ $pid =~ ^[0-9]+$ && $pane =~ ^%[0-9]+$ ]] || continue
+        grep -Fzxq "WINDOWID=$window" "/proc/$pid/environ" 2>/dev/null || continue
+        [ -z "$match" ] || return 1
+        match=$pane
+    done < <(tmux list-clients -F '#{client_pid} #{client_flags} #{pane_id} #{pane_in_mode} #{client_key_table}' 2>/dev/null)
+    [ -n "$match" ] && printf '%s' "$match"
+}
+
+paste_tmux() {
+    local pane=$1 text=$2 buffer="dictate-$BASHPID-$RANDOM"
+    printf '%s' "$text" | tmux load-buffer -b "$buffer" - || return 1
+    if ! tmux paste-buffer -d -p -b "$buffer" -t "$pane"; then
+        tmux delete-buffer -b "$buffer" 2>/dev/null
+        return 1
+    fi
+}
+
+type_at_cursor() {
+    local remaining=$1 part delay pane
+    if [ "$TYPE_CMD" = wtype ]; then
+        printf '%s' "$remaining" | wtype -
+        return
+    fi
+    if pane=$(focused_tmux_pane); then
+        paste_tmux "$pane" "$remaining"
+        return
+    fi
+    # X11 temporarily maps characters missing from the keyboard layout.
+    # Give the focused app time to read that mapping even under CPU load.
+    local LC_ALL=C
+    while [ -n "$remaining" ]; do
+        if [[ $remaining =~ ^[[:print:]]+ ]]; then
+            delay=5
+        elif [[ $remaining =~ ^[^[:print:]]+ ]]; then
+            delay=80
+        fi
+        part=${BASH_REMATCH[0]}
+        printf '%s' "$part" | LC_ALL=C.UTF-8 xdotool type --clearmodifiers --delay "$delay" --file - || return 1
+        remaining=${remaining:${#part}}
+    done
+}
+
+emit_lines() {
+    local line prefix="" stopped=0
+    # When returning to the terminal to stop live mode, don't inject pending
+    # phrases into the shell. They still appear on stdout.
+    trap 'stopped=1' INT
+    while IFS= read -r line; do
+        printf '%s\n' "$line"
+        if [ "$TYPE" = 1 ] && [ "$stopped" = 0 ]; then
+            # A transcript must never send Enter, Tab or terminal control keys.
+            line=$(printf '%s' "$line" | LC_ALL=C tr '[:cntrl:]' ' ')
+            [ -n "$line" ] || continue
+            if (( SECONDS < TYPE_AFTER )); then sleep "$((TYPE_AFTER - SECONDS))"; fi
+            [ "$stopped" = 0 ] || continue
+            type_at_cursor "$prefix$line" || die "Could not type into the focused window."
+            prefix=" "
+        fi
+    done
+}
+
 # ---------------------------------------------------------------- vocabulary
 # Terms you use (one per line, # comments) become part of whisper's prompt,
 # which biases it toward those spellings. Your --prompt goes last, so it
@@ -219,7 +307,7 @@ transcribe_file() {
     fi
     text=$(clean_text <<<"$text")
     [ -n "$text" ] || { info "No speech recognized."; return 1; }
-    printf '%s\n' "$text"
+    emit_lines <<<"$text" || return 1
     if copy_clip <<<"$text"; then info "(copied to clipboard)"; fi
 }
 
@@ -310,10 +398,10 @@ mode_live() {
     info "🎙  live on ${B}${src}${R}${D} · $MODEL_NAME · $LANG_CODE — pause to get text, Ctrl+C to finish"
     transcriber_py >"$tmp/live.py"
     trap ':' INT
-    record_raw "$src" | GROQ_API_KEY="${KEY:-}" python3 -I -u "$tmp/live.py" "$port" "$tmp" "$LANG_CODE" "$PROMPT" "$LIVE_DEVICE"
-    # Ctrl+C normally interrupts parec. Report transcription failures.
+    record_raw "$src" | GROQ_API_KEY="${KEY:-}" python3 -I -u "$tmp/live.py" "$port" "$tmp" "$LANG_CODE" "$PROMPT" "$LIVE_DEVICE" | emit_lines
+    # Ctrl+C normally interrupts parec. Report transcription and typing failures.
     local -a codes=("${PIPESTATUS[@]}")
-    status=$(( ${codes[1]:-0} ))
+    status=$(( ${codes[1]:-0} | ${codes[2]:-0} ))
     case ${codes[0]} in
         0 | 130 | 141) ;;
         *) info "Recording from $src stopped unexpectedly."; status=1 ;;
@@ -487,10 +575,11 @@ usage() {
 
 Options:
   -t, --turbo       large-v3-turbo     -s, --small   small     --base   base
-  --cpu, --gpu      select local live processing for --live
+  --cpu, --gpu      select local live processing for --live and --type
   -l, --lang LANG   spoken language: es, en, auto, …   -f, --file FILE
   --prompt TEXT     names/jargon to spell right        --live
   -d, --device SRC  input source (default: PhoneMic if running, else default mic)
+  --type            insert at the cursor without copying or pressing Enter (tmux, xdotool, wtype)
   --no-copy         don't copy the result to the clipboard
   --no-words        ignore your vocabulary (dictate words) this time
 
@@ -498,7 +587,7 @@ Online sends audio, --prompt and vocabulary to Groq. Use --no-words to omit voca
 Set GROQ_API_KEY or run 'dictate key'. Free tier: 25 MB per file, one request per live phrase.
 Local model flags and defaults apply only to whisper.cpp.
 
-Live input (--live) uses the live model. --base, -s or -t overrides either default.
+Live input (--live or --type) uses the live model. --base, -s or -t overrides either default.
 Now: backend=${BACKEND} model=${MODEL_NAME} live-model=${LIVE_MODEL} live-device=${LIVE_DEVICE} lang=${LANG_CODE}
 Local models in $(models_dir)
 EOF
@@ -510,7 +599,7 @@ MODEL_NAME=$(conf_get model); MODEL_NAME=${MODEL_NAME:-turbo}
 LIVE_MODEL=$(conf_get live-model); LIVE_MODEL=${LIVE_MODEL:-inherit}
 LIVE_DEVICE=$(conf_get live-device); LIVE_DEVICE=${LIVE_DEVICE:-gpu}
 LANG_CODE=$(conf_get lang); LANG_CODE=${LANG_CODE:-es}
-SOURCE="" PROMPT="" COPY=1 MODE=record FILE="" USE_WORDS=1
+SOURCE="" PROMPT="" COPY=1 MODE=record FILE="" USE_WORDS=1 TYPE=0 TYPE_AFTER=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -527,6 +616,7 @@ while [ $# -gt 0 ]; do
         -d | --device) SOURCE=${2:?--device needs a source}; shift ;;
         --prompt) PROMPT=${2:?--prompt needs text}; shift ;;
         --live) MODE=live ;;
+        --type) TYPE=1 COPY=0 ;;
         --no-copy) COPY=0 ;;
         --no-words) USE_WORDS=0 ;;
         words) shift; cmd_words "$@"; exit ;;
@@ -546,6 +636,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+if [ "$TYPE" = 1 ] && [ "$MODE" = record ]; then MODE=live; fi
 if [ "$MODE" = live ] && [ "$LIVE_MODEL" != inherit ]; then MODEL_NAME=$LIVE_MODEL; fi
 build_prompt
 if [ "$BACKEND" = online ]; then
@@ -570,6 +661,7 @@ fi
 
 CHILD=()
 if command -v setpriv >/dev/null; then CHILD=(setpriv --pdeathsig TERM); fi
+if [ "$TYPE" = 1 ]; then setup_typing; fi
 case $MODE in
     record) command -v parec >/dev/null || die "parec not found (install pulseaudio-utils)."; mode_record ;;
     file) mode_file "$FILE" ;;
