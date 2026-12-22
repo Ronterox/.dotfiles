@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+
+# Sample all cores together. Guest time is already counted in user and nice.
+read_cpu() {
+	read -r _ user nice system idle wait irq softirq steal _ < /proc/stat
+	busy=$((user + nice + system + irq + softirq + steal))
+	total=$((busy + idle + wait))
+}
+
+read_cpu
+prev_busy=$busy
+prev_total=$total
+sleep 0.5
+read_cpu
+elapsed=$((total - prev_total))
+((elapsed > 0)) || exit 0
+printf ' %2d%%' "$(((100 * (busy - prev_busy) + elapsed / 2) / elapsed))"
+
+awk '
+	/^MemTotal:/ { total = $2 }
+	/^MemAvailable:/ { printf "  󰍛 %2.0f%%", 100 * (1 - $2 / total); exit }
+' /proc/meminfo
+
+for sensor in /sys/class/hwmon/hwmon*; do
+	[[ $(<"$sensor/name") == coretemp && -r $sensor/temp1_input ]] || continue
+	temp=$(<"$sensor/temp1_input")
+	printf '   %d°C' "$(((temp + 500) / 1000))"
+	break
+done
+
+# Avoid waking the discrete GPU just to update the bar.
+for state in /sys/bus/pci/drivers/nvidia/*/power/runtime_status; do
+	[[ -r $state && $(<"$state") == active ]] || continue
+	gpu=$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null)
+	[[ $gpu =~ ^[0-9]+$ ]] && printf '  󰢮 %2d%%' "$gpu"
+	break
+done
+
+printf ' | \n'
