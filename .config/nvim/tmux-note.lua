@@ -33,6 +33,10 @@ local function store(updated, replacements)
   end
 end
 
+-- The popup starts with -u NONE, so load the usual mappings before local overrides.
+vim.g.mapleader = " "
+require("rontero.remap")
+
 vim.o.termguicolors = true
 vim.o.cmdheight = 0
 vim.o.showmode = false
