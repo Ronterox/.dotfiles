@@ -1,26 +1,40 @@
 #!/usr/bin/env bash
-# gemini — interactive prompt on top of gemini.ts. With arguments it is just
-# gemini.ts ("gemini 'question'", "gemini --list", ...).
+# gemini — interactive prompt on top of gemini.ts. Pass arguments and
+# piped input straight through to the CLI.
 
-if [[ $# -gt 0 ]]; then
+if [[ $# -gt 0 || ! -t 0 ]]; then
 	exec gemini.ts "$@"
 fi
 
-if [[ -t 0 && -z "$RLWRAP_IN_USE" ]] && command -v rlwrap >/dev/null 2>&1; then
-	inputrc="${TMPDIR:-/tmp}/.gemini_inputrc_${UID:-$(id -u)}"
-	cat <<-"INRC" > "$inputrc"
-	$include /etc/inputrc
-	$include ~/.inputrc
-	"\ej": "\C-v\C-j"
-	"\e\C-j": "\C-v\C-j"
-	INRC
-	export RLWRAP_IN_USE=1 INPUTRC="$inputrc"
-	exec rlwrap -m \
-		-H ~/.gemini_history \
-		-f <(printf '%s\n' /resume /delete /new /list /help /exit /status) \
-		-b " \t\n\"\\'\`@$><=;|&{(" \
-		"$0" "$@"
-fi
+complete-slash() {
+	local cmd commands=(/resume /delete /new /list /help /exit /status)
+	[[ $READLINE_LINE == /* && $READLINE_POINT -eq ${#READLINE_LINE} ]] || return
+	if [[ $READLINE_LINE == / ]]; then
+		printf '\n%s\n' "${commands[*]}"
+		return
+	fi
+	for cmd in "${commands[@]}"; do
+		[[ $cmd == "$READLINE_LINE"* ]] || continue
+		READLINE_LINE="$cmd "
+		READLINE_POINT=${#READLINE_LINE}
+		return
+	done
+}
+
+# Keep the entire draft in Readline. Alt+Enter inserts a literal LF, and
+# bracketed paste inserts clipboard text without interpreting its keys.
+set -o emacs
+bind 'set enable-bracketed-paste on'
+bind '"\e\C-m": "\C-v\C-j"'
+bind '"\e\C-j": "\C-v\C-j"'
+bind -x '"\C-i": complete-slash'
+
+# Bash needs timestamp delimiters from the first entry to reload multiline
+# history. Keep rlwrap's old, line-oriented history available for recall.
+[[ -f ~/.gemini_history ]] && history -r ~/.gemini_history
+HISTFILE=~/.gemini_history.bash
+HISTTIMEFORMAT='%s '
+[[ -f $HISTFILE ]] && history -r
 
 CYAN=$(tput setaf 6)
 DIM=$(tput dim)
@@ -44,7 +58,9 @@ load-chat() {
 	[[ -n $id ]] || return 0
 	session_id=$id
 	session_title=${title:-$id}
-	[[ -n $rid && -n $rcid ]] && session_parent="$rid,$rcid"
+	if [[ -n $rid && -n $rcid ]]; then
+		session_parent="$rid,$rcid"
+	fi
 }
 
 short-title() {
@@ -60,20 +76,22 @@ set-window-title() {
 # "14:02:11 287s · 412.3 MB JavaScript Random Array…> "
 # The idle countdown and memory are read when the prompt is drawn.
 prompt-line() {
-	printf '%s%s %s%s%s%s %s>%s ' \
+	printf '\001%s\002%s \001%s\002%s\001%s%s\002 %s>\001%s\002 ' \
 		"$CYAN" "$(date +%H:%M:%S)" \
 		"$DIM" "$(gemini.ts --status --short 2>/dev/null || echo '?')" "$NC" "$CYAN" \
 		"$(short-title)" "$NC"
 }
 
 figlet "Gemini" | lolcat
-while load-chat && set-window-title && IFS= read -rp "$(prompt-line)" prompt; do
-	while IFS= read -r -t 0.01 next_line; do
-		prompt+=$'\n'"$next_line"
-	done
-	[[ -z ${prompt//[[:space:]]/} ]] && continue
+# Delimit on Enter (CR) so read preserves embedded LFs from Readline.
+while load-chat && set-window-title && IFS= read -er -d $'\r' -p "$(prompt-line)" prompt; do
+	[[ $prompt == *[![:space:]]* ]] || continue
+	history -s -- "$prompt"
+	history -a
 
-	read -r cmd rest <<<"$prompt"
+	# A command on the first line of a multiline paste is part of the text.
+	cmd=""
+	[[ $prompt == *$'\n'* ]] || read -r cmd rest <<<"$prompt"
 	case $cmd in
 	/exit | /quit)
 		exit 0
@@ -109,6 +127,8 @@ while load-chat && set-window-title && IFS= read -rp "$(prompt-line)" prompt; do
 		;;
 	/help)
 		cat <<-EOF
+		Enter sends, Alt+Enter inserts a newline. Paste to edit before sending.
+
 		/resume [text] - pick a recent chat (fzf) and show its transcript
 		/delete [text] - pick chats (fzf, tab for several) and delete them
 		/new           - start a new chat with the next message
@@ -123,7 +143,8 @@ while load-chat && set-window-title && IFS= read -rp "$(prompt-line)" prompt; do
 		[[ -n $session_id ]] && args+=(--session "$session_id")
 		[[ -n $session_id && -n $session_parent ]] && args+=(--parent "$session_parent")
 		: > "$chat_file"
-		gemini.ts "${args[@]}" -- "$prompt"
+		# Pass the draft on stdin so large pastes don't hit the argv limit.
+		gemini.ts "${args[@]}" <<<"$prompt"
 		load-chat
 		;;
 	esac
