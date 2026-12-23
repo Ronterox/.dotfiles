@@ -1,0 +1,29 @@
+#!/bin/sh
+# Toggle a read-only view of a live pane: tmux-watch <pane> <current-pane>
+# The real pane is swapped into a right split, and a placeholder keeps its spot.
+target=$1
+here=$2
+
+if [ -z "$target" ] || ! tmux list-panes -a -F '#{pane_id}' | grep -qx "$target"; then
+    exec tmux display-message 'No live pane marked with that letter'
+fi
+
+holder=$(tmux list-panes -a -F '#{pane_id} #{@watching}' |
+    awk -v t="$target" '$2 == t { print $1; exit }')
+
+if [ -n "$holder" ]; then
+    exec tmux swap-pane -d -s "$holder" -t "$target" \; \
+        select-pane -e -t "$target" \; \
+        kill-pane -t "$holder"
+fi
+
+if [ "$(tmux display-message -p -t "$target" '#{window_id}')" = "$(tmux display-message -p -t "$here" '#{window_id}')" ]; then
+    exec tmux display-message 'That pane is already in this window'
+fi
+
+# The placeholder exits on its own if the watched process ends
+holder=$(tmux split-window -dhf -t "$here" -P -F '#{pane_id}' \
+    "echo 'Pane is being watched elsewhere'; while tmux list-panes -a -F '#{pane_id}' | grep -qx '$target'; do sleep 2; done")
+tmux set-option -p -t "$holder" @watching "$target" \; \
+    swap-pane -d -s "$target" -t "$holder" \; \
+    select-pane -d -t "$target"
