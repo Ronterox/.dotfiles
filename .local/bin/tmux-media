@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Browse local media and Lens pages mentioned in this tmux server's scrollback."""
+
+import html
+import mmap
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from functools import lru_cache
+from urllib.parse import unquote
+
+FORMATS = {
+    "Image": "png jpg jpeg jpe webp gif bmp avif heic heif tiff tif ico svg jxl",
+    "Video": "mp4 m4v mov mkv webm avi mpg mpeg ogv flv wmv mts m2ts 3gp",
+    "Audio": "mp3 wav flac m4a aac ogg oga opus wma aif aiff caf weba",
+    "Lens": "html",
+}
+KINDS = {ext: kind for kind, formats in FORMATS.items() for ext in formats.split()}
+COLORS = {"Image": 117, "Video": 183, "Audio": 114, "Lens": 221}
+END = re.compile(r"\.(" + "|".join(KINDS) + r")(?![\w/-]|\.\w)", re.I)
+START = re.compile(r"""(?:^|[\s(`'"\[<=:,|])(?=(?:file://|sandbox:)?(?:/|~/|\.\.?/))""")
+QUOTED = re.compile(r"""[`'"]([^`'"]+)$""")
+TOKEN = re.compile(r"""(?:\\ |[^\s`"'<>|=,;:])+\Z""")
+LENS_COMMAND = re.compile(
+    r"""(?<![\w.-])lens\s+(?:open|test)\s+(?:--show\s+)?(?:["'`][^"'`]*|(?:\\.|[^\\\s;|&])+)\Z"""
+)
+LENS_CALL = re.compile(rb"\blens\s*\(\s*\{")
+
+
+def plain_text(raw):
+    text = html.unescape(re.sub(r"<[^>]*>", "", raw.decode(errors="replace")))
+    return " ".join("".join(c for c in text if c.isprintable() or c.isspace()).split())
+
+
+@lru_cache(maxsize=256)
+def lens_info(path):
+    # Lens injects its kit at runtime. The call can follow megabytes of
+    # embedded data, so search the file and keep only small bits of text.
+    try:
+        with open(path, "rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as page:
+            heading = re.search(rb"<title\b[^>]*>(.{1,1024}?)</title>", page, re.I | re.S)
+            title = plain_text(heading[1]) if heading else ""
+            call = LENS_CALL.search(page)
+            spec = page[call.end():call.end() + 8192] if call else b""
+    except (OSError, ValueError):
+        return False, "", ""
+    intro = re.search(rb"""\bintro\s*:\s*(['"`])((?:\\.|(?!\1)[^\\]){1,2048})\1""", spec, re.S)
+    return bool(call), title, plain_text(intro[2]) if intro else ""
+
+
+def candidates(fragment):
+    # Work backwards from the extension. A path can contain spaces, even in
+    # unquoted prose. Validate against the filesystem, never evaluate pane text.
+    for match in reversed(list(START.finditer(fragment))):
+        yield fragment[match.end():]
+    quoted = QUOTED.search(fragment)
+    if quoted:
+        yield quoted[1]
+    token = TOKEN.search(fragment)
+    if token and not token[0].startswith("//"):
+        name = token[0].lstrip("([{")
+        yield name
+        if "(" in name:  # Relative paths in Read(page.html) and Markdown links.
+            yield name.rsplit("(", 1)[1]
+
+
+def resolve(fragment, cwd):
+    for name in candidates(fragment):
+        if name.startswith(("sandbox:/", "file:///")):
+            name = name.removeprefix("sandbox:").removeprefix("file://")
+        if name.startswith("//") or "://" in name:
+            continue
+        name = name.replace(r"\ ", " ")
+        if name.startswith("~/"):
+            name = os.path.expanduser(name)
+        for local in dict.fromkeys((name, unquote(name))):
+            path = os.path.abspath(os.path.join(cwd, local))
+            if not path.isprintable():
+                continue
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode) and os.access(path, os.R_OK):
+                return path, info.st_mtime_ns
+
+
+def paths(text, cwd):
+    for line in text.splitlines():
+        start = 0
+        for end in END.finditer(line):
+            fragment = line[max(start, end.end() - 4096):end.end()]
+            start = end.end()
+            if match := resolve(fragment, cwd):
+                if kind(match[0]) == "Lens" and not (LENS_COMMAND.search(fragment) or lens_info(match[0])[0]):
+                    continue
+                yield match
+
+
+def snapshot():
+    # -J joins soft wraps. If an app has switched to the alternate screen,
+    # also inspect the saved screen behind it.
+    fmt = "#{pane_id}\t#{alternate_on}\t#S:#I.#P\t#{pane_current_path}"
+    panes = subprocess.check_output(["tmux", "list-panes", "-a", "-F", fmt], text=True)
+    files = {}
+    for pane in panes.splitlines():
+        pane_id, alternate, label, cwd = pane.split("\t", 3)
+        for flag in (["-pJ", "-apJ"] if alternate == "1" else ["-pJ"]):
+            result = subprocess.run(
+                ["tmux", "capture-pane", flag, "-S", "-", "-t", pane_id],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace",
+            )
+            for path, modified in paths(result.stdout, cwd):
+                files.setdefault(path, (modified, set()))[1].add(label)
+    return files
+
+
+def kind(path):
+    return KINDS[path.rsplit(".", 1)[1].lower()]
+
+
+def row(path, modified, panes):
+    media = kind(path)
+    date = time.strftime("%m-%d %H:%M", time.localtime(modified / 1e9))
+    name = lens_info(path)[1] if media == "Lens" else ""
+    return (f"\033[38;5;{COLORS[media]}m{media:5}\033[m  \033[2m{date}\033[m  "
+            f"{name or os.path.basename(path)}\t{path}\t{', '.join(sorted(panes))}")
+
+
+def duration(path):
+    try:
+        return float(subprocess.check_output([
+            "ffprobe", "-v", "error", "-protocol_whitelist", "file",
+            "-show_entries", "format=duration", "-of", "csv=p=0", path,
+        ], stderr=subprocess.DEVNULL, timeout=2))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
+def thumbnail(path, width, height, seconds):
+    # Limit decoding work when moving quickly through the selection.
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-protocol_whitelist", "file",
+           "-threads", "2", "-filter_threads", "1", "-filter_complex_threads", "1"]
+    if kind(path) == "Audio":
+        cmd += ["-t", "60", "-i", path, "-filter_complex",
+                f"[0:a:0]aresample=8000,showwavespic=s={width}x{height}:"
+                "colors=0x93d9cb:scale=sqrt"]
+    else:
+        # Skip opening fades when we know how long the clip is.
+        if seconds >= 1:
+            cmd += ["-ss", str(seconds * 0.15)]
+        cmd += ["-i", path, "-vf",
+                f"scale={width}:{height}:force_original_aspect_ratio=decrease"]
+    data = subprocess.check_output(
+        [*cmd, "-frames:v", "1", "-threads", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
+        stderr=subprocess.DEVNULL, timeout=6,
+    )
+    if not data:
+        raise ValueError("No frame")
+    return data
+
+
+def render(path, cols, lines, seconds):
+    cell_w, cell_h = map(int, os.environ["MEDIA_CELL"].split(","))
+    width, height = cols * cell_w, lines * cell_h
+    image = None if kind(path) == "Image" else thumbnail(path, width, height, seconds)
+    source = [path] if image is None else []
+    if os.environ["MEDIA_TERM"] == "xterm-kitty" and shutil.which("kitty"):
+        cmd = ["kitty", "+kitten", "icat", "--unicode-placeholder", "--passthrough=tmux",
+               "--transfer-mode=stream", "--scale-up", "--loop=0",
+               "--stdin=yes" if image else "--stdin=no", f"--place={cols}x{lines}@0x0",
+               f"--use-window-size={cols},{lines},{width},{height}", *source]
+        result = subprocess.run(cmd, input=image, capture_output=True, timeout=6)
+        if result.returncode == 0 and result.stdout:
+            # fzf mistakes tmux passthrough for a full-height Sixel image in
+            # popups. Send pixels to Kitty and only the placeholder cells to fzf.
+            graphics, end, cells = result.stdout.rpartition(b"\033\\")
+            with open("/dev/tty", "wb") as tty:
+                tty.write(graphics.lstrip(b"\r") + end)
+            sys.stdout.buffer.write(cells.rstrip(b"\n") + b"\033[m")
+            return
+    subprocess.run(["chafa", "-f", "symbols", "--duration=0", f"--size={cols}x{lines}",
+                    *(source or ["-"])], input=image, check=True, stderr=subprocess.DEVNULL, timeout=6)
+
+
+def preview(path, panes):
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    cols = max(1, int(os.environ["FZF_PREVIEW_COLUMNS"]) - 1)
+    lines = int(os.environ["FZF_PREVIEW_LINES"])
+    print(path, flush=True)
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        print("File no longer available")
+        return
+    details = f"{size / 1048576:.1f} MiB" if size >= 1048576 else f"{size / 1024:.1f} KiB"
+    seconds = duration(path) if kind(path) in ("Audio", "Video") else 0
+    if seconds > 0:
+        minutes, sec = divmod(round(seconds), 60)
+        details += f"  ·  {minutes}:{sec:02}"
+    details += f"  ·  {panes}"
+    print(f"\033[2m{details}\033[m", flush=True)
+    if kind(path) == "Lens":
+        # A real Lens render runs the page's JS and changes the user's tabs.
+        _, title, intro = lens_info(path)
+        print(f"\n\033[1;38;5;221m{title or os.path.basename(path)}\033[m")
+        if intro:
+            print(f"\n{intro}")
+        print("\n\033[2mEnter opens this page in Lens\033[m")
+        return
+    lines -= (len(path) - 1) // cols + (len(details) - 1) // cols + 3
+    if lines > 0:
+        try:
+            render(path, cols, lines, seconds)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            print("Preview unavailable")
+
+
+def pick(files):
+    # A popup has no pixel dimensions of its own. Use the attached client's
+    # terminal and cell size instead of the server's inherited Kitty variables.
+    fmt = "#{client_termname},#{window_cell_width},#{window_cell_height}"
+    client = subprocess.check_output(["tmux", "display-message", "-p", fmt], text=True)
+    term, w, h = client.strip().split(",")
+    os.environ["MEDIA_TERM"] = term
+    os.environ["MEDIA_CELL"] = f"{int(w or 0) or 10},{int(h or 0) or 20}"
+    if term == "xterm-kitty":
+        os.environ.pop("NO_COLOR", None)  # Foreground colors encode Kitty image IDs.
+    script = shlex.quote(os.path.abspath(__file__))
+    query = ""
+    by_path = False
+    while True:
+        order = sorted(files, key=str.casefold if by_path else lambda p: (-files[p][0], p))
+        rows = "\n".join(row(path, *files[path]) for path in order)
+        result = subprocess.run([
+            "fzf", "--ansi", "--cycle", "--no-sort", "--layout=reverse", "--delimiter=\t",
+            "--prompt=Media › ", "--info=inline-right", "--print-query", "--query", query,
+            "--with-nth=2" if by_path else "--with-nth=1..",
+            "--expect=ctrl-s,ctrl-y", "--accept-nth=2",
+            "--header=Enter open · ^O open & stay · ^Y copy\n^S sort · " + ("path" if by_path else "newest first"),
+            "--preview", f"{script} --preview {{2}} {{3}}",
+            "--preview-window=right,55%,wrap,border-left,<48(down,60%,wrap,border-top)",
+            "--bind", f"ctrl-o:execute-silent({script} --open {{2}})",
+        ], input=rows, stdout=subprocess.PIPE, text=True)
+        if result.returncode:
+            return
+        query, key, *selection = result.stdout.splitlines()
+        if key == "ctrl-s":
+            by_path = not by_path
+            continue
+        if not selection:
+            return
+        path = selection[0]
+        if key == "ctrl-y":
+            subprocess.run(["tmux", "load-buffer", "-w", "-"], input=path.encode())
+            if shutil.which("xclip") and os.getenv("DISPLAY"):
+                subprocess.run(["xclip", "-selection", "clipboard"], input=path.encode(),
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            open_file(path)
+        return
+
+
+def open_file(path):
+    command = ["lens", "open"] if kind(path) == "Lens" else ["xdg-open"]
+    subprocess.Popen([*command, path], start_new_session=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def main():
+    if sys.argv[1:2] == ["--preview"]:
+        preview(*sys.argv[2:])
+    elif sys.argv[1:2] == ["--open"]:
+        open_file(sys.argv[2])
+    else:
+        print("Looking for media in tmux scrollback…", flush=True)
+        files = snapshot()
+        if files:
+            pick(files)
+        else:
+            input("No readable media files found. Press Enter to close.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, EOFError):
+        pass
