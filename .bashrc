@@ -419,7 +419,7 @@ alias aptg='apt upgrade'
 
 # ------------------- System -------------------
 
-# memhogs [MIN_MB=50] [MIN_HOURS=1]
+# memhogs [-h] [MIN_MB=50] [MIN_HOURS=1]
 # Your background process trees (no terminal attached), heaviest first.
 # A tree is a process sitting right under init/systemd plus all its descendants,
 # so a tiny daemon holding a big headless Chrome shows its real weight.
@@ -434,7 +434,17 @@ alias aptg='apt upgrade'
 # RSS counts shared memory once per process, so totals run slightly high.
 # Colors: red >= 500MB, yellow >= 200MB; green = service, yellow = terminal.
 memhogs() {
+    local usage="Usage: memhogs [-h] [MIN_MB=50] [MIN_HOURS=1]
+Background process trees by RAM + swap, heaviest first. \"<- leftover?\" marks likely strays.
+  memhogs        at least 50MB and 1 hour old
+  memhogs 0      any size, at least 1 hour old
+  memhogs 200 6  at least 200MB and 6 hours old"
+    case ${1:-} in -h|--help) echo "$usage"; return ;; esac
     local min_mb=${1:-50} min_hours=${2:-1} roots main_tmux
+    if [[ ! $min_mb =~ ^[0-9]+$ || ! $min_hours =~ ^[0-9]+$ ]]; then
+        echo "$usage" >&2
+        return 2
+    fi
     local red="" yellow="" green="" dim="" bold="" reset=""
     if [ -t 1 ]; then   # colors only when printing to a terminal
         red=$'\e[31m' yellow=$'\e[33m' green=$'\e[32m' dim=$'\e[2m' bold=$'\e[1m' reset=$'\e[0m'
