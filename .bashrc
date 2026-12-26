@@ -423,6 +423,8 @@ alias aptg='apt upgrade'
 # Your background process trees (no terminal attached), heaviest first.
 # A tree is a process sitting right under init/systemd plus all its descendants,
 # so a tiny daemon holding a big headless Chrome shows its real weight.
+#   TOTAL    RAM + swap. Idle processes get pushed to swap, so RAM alone hides them.
+#   SWAP     the part of TOTAL that is in swap.
 #   WHERE    the systemd unit it lives in. A service was started on purpose;
 #            "terminal" means a shell launched it and it outlived that shell,
 #            so it is likely leftover (marked with <-).
@@ -438,7 +440,7 @@ memhogs() {
     fi
     roots="1,$(pgrep -u "$USER" -x systemd | paste -sd,)"
 
-    printf "%s%7s %6s %-8s %-22s %-26s %s%s\n" "$bold" TOTAL AGE PID NAME WHERE BIGGEST "$reset"
+    printf "%s%7s %7s %6s %-8s %-22s %-26s %s%s\n" "$bold" TOTAL SWAP AGE PID NAME WHERE BIGGEST "$reset"
 
     # Each line goes out as "SIZE_KB<tab>text" so sort can order it, then the key is cut off.
     ps -eo pid=,ppid=,user=,tty=,etimes=,rss=,args= | awk \
@@ -461,9 +463,23 @@ memhogs() {
         return base
     }
 
-    # KB -> "742MB" or "2.7GB", padded to 7 chars and colored by size
+    # KB a process has in swap (ps cannot show it)
+    function swapped(pid,   f, line, tok, kb) {
+        f = "/proc/" pid "/status"
+        while ((getline line < f) > 0)
+            if (line ~ /^VmSwap:/) { split(line, tok, " "); kb = tok[2]; break }
+        close(f)
+        return kb + 0
+    }
+
+    # KB -> "742MB" or "2.7GB"
+    function human(kb) {
+        return kb >= 1048576 ? sprintf("%.1fGB", kb / 1048576) : sprintf("%dMB", kb / 1024)
+    }
+
+    # Same, padded to 7 chars and colored by size
     function size(kb,   s, c) {
-        s = kb >= 1048576 ? sprintf("%.1fGB", kb / 1048576) : sprintf("%dMB", kb / 1024)
+        s = human(kb)
         c = kb >= 512000 ? R : kb >= 204800 ? Y : ""
         return c sprintf("%7s", s) N
     }
@@ -472,7 +488,8 @@ memhogs() {
 
     {
         pid = $1
-        parent[pid] = $2; owner[pid] = $3; tty[pid] = $4; age[pid] = $5; rss[pid] = $6
+        parent[pid] = $2; owner[pid] = $3; tty[pid] = $4; age[pid] = $5
+        swap[pid] = swapped(pid); mem[pid] = $6 + swap[pid]
         cmd = $0; sub(/^ *([^ ]+ +){6}/, "", cmd); args[pid] = cmd
     }
 
@@ -482,8 +499,8 @@ memhogs() {
             top = pid
             while (!(parent[top] in is_root) && (parent[top] in parent)) top = parent[top]
             if (!(parent[top] in is_root)) continue
-            total[top] += rss[pid]
-            if (rss[pid] > big_rss[top]) { big_rss[top] = rss[pid]; big[top] = pid }
+            total[top] += mem[pid]; swap_total[top] += swap[pid]
+            if (mem[pid] > big_mem[top]) { big_mem[top] = mem[pid]; big[top] = pid }
         }
 
         for (top in total) {
@@ -508,12 +525,12 @@ memhogs() {
 
             biggest = ""
             if (big[top] != top)
-                biggest = D name(args[big[top]]) " " int(big_rss[top] / 1024) "MB" N
+                biggest = D name(args[big[top]]) " " int(big_mem[top] / 1024) "MB" N
 
             sum += total[top]
             if (flag) leftover += total[top]
 
-            printf "%d\t%s %5.1fh %-8s %-22s %s%-26s%s %s%s\n", total[top], size(total[top]),
+            printf "%d\t%s %7s %5.1fh %-8s %-22s %s%-26s%s %s%s\n", total[top], size(total[top]), human(swap_total[top]),
                 age[top] / 3600, top, substr(nm, 1, 22), color, substr(where, 1, 26), N, biggest, flag
         }
 
