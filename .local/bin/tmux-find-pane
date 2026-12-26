@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Snapshot once so typing a query never has to recapture the panes.
+dir=$(mktemp -d) || exit 1
+trap 'rm -rf -- "$dir"' EXIT
+cd "$dir" || exit 1
+
+while read -r pane; do
+    # -M follows the visible screen in copy mode, -J joins wrapped lines.
+    tmux display-message -p -t "$pane" '#S:#I.#P  #W  ·  #T' \; \
+        capture-pane -pJM -t "$pane" > "./$pane" 2>/dev/null || rm -f "$pane"
+done < <(tmux list-panes -a -F '#{pane_id}')
+
+# Keep the pane ID and first matching line for switching and preview scrolling.
+# shellcheck disable=SC2016  # fzf runs this in a separate shell on each change.
+search='rg --no-config -SnH -m1 --sort path --no-heading -- {q} %* 2>/dev/null |
+    while IFS=: read -r pane line match; do
+        read -r title < "$pane"
+        if [ "$line" = 1 ]; then match=""; else match="  │  $match"; fi
+        printf "%s\t%s\t%s%s\n" "$pane" "$line" "$title" "$match"
+    done'
+
+pane=$(fzf --disabled --layout=reverse --prompt='Pane › ' \
+    --delimiter=$'\t' --with-nth=3.. --accept-nth=1 \
+    --bind "start,change:reload:$search" \
+    --preview 'rg --no-config -S --color=always --passthru -- {q} {1}' \
+    --preview-window='down,60%,+{2}-/3,wrap' </dev/null) || exit 0
+
+tmux switch-client -Z -c "$1" -t "$pane"

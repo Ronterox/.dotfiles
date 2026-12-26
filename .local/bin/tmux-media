@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Browse local media and Lens pages mentioned in this tmux server's scrollback."""
+"""Browse local media and Lens pages from tmux scrollback and live agent transcripts."""
 
+import hashlib
 import html
+import json
 import mmap
 import os
 import re
@@ -10,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from functools import lru_cache
 from urllib.parse import unquote
@@ -23,13 +26,34 @@ FORMATS = {
 KINDS = {ext: kind for kind, formats in FORMATS.items() for ext in formats.split()}
 COLORS = {"Image": 117, "Video": 183, "Audio": 114, "Lens": 221}
 END = re.compile(r"\.(" + "|".join(KINDS) + r")(?![\w/-]|\.\w)", re.I)
+MEDIA_BYTES = re.compile(rb"\.(?:" + "|".join(KINDS).encode() + rb")\b", re.I)
 START = re.compile(r"""(?:^|[\s(`'"\[<=:,|])(?=(?:file://|sandbox:)?(?:/|~/|\.\.?/))""")
 QUOTED = re.compile(r"""[`'"]([^`'"]+)$""")
-TOKEN = re.compile(r"""(?:\\ |[^\s`"'<>|=,;:])+\Z""")
+# Match the final token backwards so a long unbroken log line stays linear.
+TOKEN = re.compile(r"""(?: \\|[^\s`"'<>|=,;:])+""")
 LENS_COMMAND = re.compile(
     r"""(?<![\w.-])lens\s+(?:open|test)\s+(?:--show\s+)?(?:["'`][^"'`]*|(?:\\.|[^\\\s;|&])+)\Z"""
 )
 LENS_CALL = re.compile(rb"\blens\s*\(\s*\{")
+STYLE = re.compile(r"\x1b\[[0-9;:]*m")
+HYPERLINK = re.compile(
+    r"\x1b\]8;[^;\a\x1b]*;([^\a\x1b]*)(?:\a|\x1b\\)"
+    r"(?:([^\n\x1b]*)\x1b\]8;[^;\a\x1b]*;(?:\a|\x1b\\))?"
+)
+
+
+def link_text(match):
+    # Codex displays just the basename. Prefer the actual OSC 8 target over
+    # a possibly unrelated file with the same name in the pane's directory.
+    target, label = match.groups()
+    if not target.startswith("file:"):
+        return label or ""
+    local = re.match(r"file://(?:localhost)?(/[^?#]*)", target)
+    if not local:
+        return ""
+    path = unquote(local[1])
+    # tmux can end the link at a soft wrap and append the rest of the label.
+    return f" {path} " if path.isprintable() else ""
 
 
 def plain_text(raw):
@@ -61,9 +85,11 @@ def candidates(fragment):
     quoted = QUOTED.search(fragment)
     if quoted:
         yield quoted[1]
-    token = TOKEN.search(fragment)
-    if token and not token[0].startswith("//"):
-        name = token[0].lstrip("([{")
+    if " " in fragment and not fragment.startswith("/"):
+        yield fragment  # A structured tool argument can be a whole relative path.
+    token = TOKEN.match(fragment[::-1])
+    if token and not token[0].endswith("//"):
+        name = token[0][::-1].lstrip("([{")
         yield name
         if "(" in name:  # Relative paths in Read(page.html) and Markdown links.
             yield name.rsplit("(", 1)[1]
@@ -80,17 +106,25 @@ def resolve(fragment, cwd):
             name = os.path.expanduser(name)
         for local in dict.fromkeys((name, unquote(name))):
             path = os.path.abspath(os.path.join(cwd, local))
-            if not path.isprintable():
-                continue
-            try:
-                info = os.stat(path)
-            except OSError:
-                continue
-            if stat.S_ISREG(info.st_mode) and os.access(path, os.R_OK):
-                return path, info.st_mtime_ns
+            if (modified := readable(path)) is not None:
+                return path, modified
+
+
+def readable(path):
+    if not path.isprintable():
+        return None
+    try:
+        info = os.stat(path)
+        if stat.S_ISREG(info.st_mode) and os.access(path, os.R_OK):
+            return info.st_mtime_ns
+    except OSError:
+        pass
+    return None
 
 
 def paths(text, cwd):
+    # capture-pane -e retains hyperlinks as well as color changes within paths.
+    text = HYPERLINK.sub(link_text, STYLE.sub("", text))
     for line in text.splitlines():
         start = 0
         for end in END.finditer(line):
@@ -102,22 +136,281 @@ def paths(text, cwd):
                 yield match
 
 
-def snapshot():
-    # -J joins soft wraps. If an app has switched to the alternate screen,
-    # also inspect the saved screen behind it.
-    fmt = "#{pane_id}\t#{alternate_on}\t#S:#I.#P\t#{pane_current_path}"
-    panes = subprocess.check_output(["tmux", "list-panes", "-a", "-F", fmt], text=True)
+def pane_files(pane_id, alternate, cwd, start="-"):
+    # -J joins soft wraps. Also inspect the saved screen behind an alternate screen.
     files = {}
-    for pane in panes.splitlines():
-        pane_id, alternate, label, cwd = pane.split("\t", 3)
-        for flag in (["-pJ", "-apJ"] if alternate == "1" else ["-pJ"]):
-            result = subprocess.run(
-                ["tmux", "capture-pane", flag, "-S", "-", "-t", pane_id],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace",
-            )
-            for path, modified in paths(result.stdout, cwd):
-                files.setdefault(path, (modified, set()))[1].add(label)
+    for flag in (["-peJ", "-apeJ"] if alternate == "1" else ["-peJ"]):
+        result = subprocess.run(
+            ["tmux", "capture-pane", flag, "-S", start, "-t", pane_id],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        for line in result.stdout.split(b"\n"):
+            if b"." in line:
+                files.update(paths(line.decode(errors="replace"), cwd))
     return files
+
+
+@lru_cache(maxsize=1)
+def panel():
+    # The same session, lock and subagent discovery as the comments popup.
+    directory = os.getenv("AIPANEL_DIR", "~/Documents/Projects/AIProjects/HarnessTools/aipanel")
+    sys.path.insert(0, os.path.expanduser(directory))
+    try:
+        import aipanel
+        return aipanel
+    finally:
+        sys.path.pop(0)
+
+
+def sessions(panes):
+    ap = panel()
+    src = ap.Source(os.path.expanduser("~/.claude"), ["tmux"], ap.CODEX_DIR, ap.AGY_DIR)
+    for t in src.tiles(capture=False):
+        if t.pane in panes and t.path and os.path.isfile(t.path):
+            yield t.pane, t.cli, t.path, t.cwd or panes[t.pane][2]
+
+
+def shell_paths(cmd, cwd):
+    # No evaluation, variable expansion or recursive searches. Recover the
+    # implicit destination in "mv /tmp/name.png ./assets/" after the move.
+    base = cwd
+    for line in cmd.replace("\\\n", "").splitlines():
+        if not re.search(r"\b(?:cd|mv|cp|install)\s", line):
+            if cwd != base:
+                yield from paths(line, cwd)
+            continue
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|()")
+        lexer.whitespace_split = True
+        words = []
+        try:
+            for word in [*lexer, ";"]:
+                if not re.fullmatch(r"[;&|()]+", word):
+                    words.append(word)
+                    continue
+                if not words:
+                    continue
+                command, *args = words
+                words = []
+                command = os.path.basename(command)
+                # GNU cp/mv also allow the target directory before the sources.
+                for i, arg in enumerate(args):
+                    if arg in ("-t", "--target-directory") and i + 1 < len(args):
+                        args.append(args.pop(i + 1))
+                        break
+                    if arg.startswith("--target-directory="):
+                        args.append(arg.partition("=")[2])
+                        break
+                args = [a for a in args if not a.startswith("-")]
+                if command == "cd" and args:
+                    cwd = os.path.abspath(os.path.join(cwd, os.path.expanduser(args[0])))
+                elif command in ("cp", "mv", "install") and len(args) >= 2:
+                    dest = os.path.join(cwd, os.path.expanduser(args[-1]))
+                    if os.path.isdir(dest):
+                        for src in args[:-1]:
+                            yield from paths(os.path.join(dest, os.path.basename(src)), cwd)
+                if command != "cd":
+                    for arg in args:
+                        yield from paths(arg, cwd)
+        except ValueError:
+            continue
+
+
+def strings(value):
+    # Skip image data and private reasoning. Some tools nest paths in lists
+    # or objects, others put the final path in their output or patch text.
+    if isinstance(value, str):
+        if END.search(value):
+            yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from strings(item)
+    elif isinstance(value, dict):
+        if value.get("type") in ("thinking", "redacted_thinking", "reasoning", "Reasoning"):
+            return
+        for key, item in value.items():
+            if key not in ("data", "encrypted_content", "thinking", "signature"):
+                yield from strings(item)
+
+
+def record_paths(cli, entry, cwd):
+    typ = entry.get("type")
+    if cli == "claude":
+        if typ not in ("assistant", "user") or entry.get("isMeta"):
+            return
+        cwd = entry.get("cwd") or cwd
+        body = entry["message"]["content"]
+        for block in body if isinstance(body, list) else [body]:
+            if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") == "Bash":
+                yield from shell_paths(block["input"]["command"], cwd)
+            for text in strings(block):
+                yield from paths(text, cwd)
+        return
+    if typ not in ("event_msg", "response_item"):
+        return
+    body = entry["payload"]
+    if body.get("role") in ("developer", "system"):
+        return
+    if body.get("type") == "item_completed":
+        body = body["item"]
+    if body.get("type") == "function_call":
+        body = json.loads(body["arguments"]) if isinstance(body.get("arguments"), str) else body["arguments"]
+    if body.get("type") == "local_shell_call":
+        body = body["action"]
+    cwd = os.path.join(cwd, body.get("workdir") or body.get("cwd") or "")
+    cmd = body.get("cmd") or body.get("command")
+    if cmd:
+        yield from shell_paths(panel()._codex_cmd(cmd), cwd)
+    if body.get("type") == "FileChange":
+        for path in body.get("changes", {}):
+            yield from paths(path, cwd)
+    for text in strings(body):
+        yield from paths(text, cwd)
+
+
+def json_paths(file, cli, cwd, offset):
+    # Most bytes are embedded images. Locate rows containing extensions
+    # before copying or decoding them. Replay the last block on append.
+    if not os.fstat(file.fileno()).st_size:
+        return
+    with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        pos = data.rfind(b"\n", 0, max(0, offset - 65536)) + 1
+        while match := MEDIA_BYTES.search(data, pos):
+            start = data.rfind(b"\n", 0, match.start()) + 1
+            end = data.find(b"\n", match.end())
+            if end < 0:
+                end = len(data)
+            pos = end + 1
+            if cli == "claude" and b'"type":"api-request-blob"' in data[start:min(end, start + 256)]:
+                continue
+            try:
+                yield from record_paths(cli, json.loads(data[start:end]), cwd)
+            except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                continue
+
+
+def agy_paths(path, cwd):
+    ap = panel()
+    rows = ap.ro_query_or_none(path, "select idx,step_type,status,step_payload from steps "
+                              "where step_type in (14,15,132) order by idx")
+    if rows is None:
+        raise OSError("agy database unavailable")
+    for row in rows:
+        blob = row["step_payload"]
+        if not isinstance(blob, bytes) or not MEDIA_BYTES.search(blob):
+            continue
+        if row["step_type"] == 132:
+            call = ap.pb_get(blob, *ap.AGY_FIELDS["call"])
+            args = ap._agy_inp(call[-1] if call else b"", blob)
+            base = os.path.join(cwd, ap._str(args.get("Cwd")) or cwd)
+            yield from shell_paths(ap._str(args.get("CommandLine")), base)
+            for text in strings(args):
+                yield from paths(text, base)
+            yield from paths(ap.pb_str(blob, *ap.AGY_FIELDS["result"]), base)
+        else:
+            for _, text in ap.parse_agy([(row["idx"], row["step_type"], row["status"], blob)]):
+                yield from paths(text, cwd)
+
+
+def transcript_files(cli, path, cwd):
+    # Keep only paths, never transcript text or commands. Validate every hit
+    # again, even if the transcript did not change since the previous visit.
+    root = os.getenv("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    cache = os.path.join(root, "tmux-media")
+    key = hashlib.sha256(os.fsencode(repr((cli, path, cwd)))).hexdigest()
+    index = os.path.join(cache, key + ".json")
+    st = os.stat(path)
+    sig = [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
+    if cli == "agy":
+        sig.extend(panel().db_sig(path)[1] or ())
+    found, offset = set(), 0
+    try:
+        with open(index) as f:
+            old, names = json.load(f)
+        if old == sig or (cli != "agy" and old[:2] == sig[:2] and old[2] < sig[2]):
+            found.update(p for p in names if isinstance(p, str) and os.path.isabs(p) and END.search(p))
+            offset = old[2]
+    except (OSError, ValueError, TypeError, IndexError):
+        old = None
+    if cli == "agy":
+        if old != sig:
+            found.update(p for p, _ in agy_paths(path, cwd))
+    else:
+        # A long-running tool may have created its output without appending
+        # another record. Check the newest commands even on a cache hit.
+        with open(path, "rb") as f:
+            found.update(p for p, _ in json_paths(f, cli, cwd, offset))
+    if old != sig:
+        try:
+            os.makedirs(cache, mode=0o700, exist_ok=True)
+            with tempfile.NamedTemporaryFile("w", dir=cache, delete=False) as f:
+                json.dump([sig, sorted(found)], f)
+            os.replace(f.name, index)
+        except OSError:
+            pass
+    return {p: m for p in found if (m := readable(p)) is not None}
+
+
+def transcript_sources(panes):
+    try:
+        return sorted(sessions(panes), key=lambda s: -os.path.getsize(s[2]))
+    except (ImportError, OSError):
+        return []  # The picker also works on machines without aipanel.
+
+
+def batches(panes):
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+
+    with ProcessPoolExecutor(max_workers=7) as pool:
+        # tmux serializes captures. Read recent lines while locating transcripts
+        # so a pane with a long history can't hold up the first results.
+        sources = pool.submit(transcript_sources, panes)
+        jobs = {pool.submit(pane_files, pane, "0", cwd, "-200"): label
+                for pane, (_, label, cwd) in panes.items()}
+        for job in as_completed(jobs):
+            yield jobs[job], job
+        jobs = {}
+        scans = [(pane, pane_files, (pane, alt, cwd)) for pane, (alt, _, cwd) in panes.items()]
+        scans[1:1] = [(pane, transcript_files, (cli, path, cwd))
+                      for pane, cli, path, cwd in sources.result()]
+        for pane, scan, args in scans:
+            jobs[pool.submit(scan, *args)] = panes[pane][1]
+        for job in as_completed(jobs):
+            yield jobs[job], job
+
+
+def scan():
+    fmt = "#{pane_id}\t#{alternate_on}\t#S:#I.#P\t#{pane_current_path}"
+    raw = subprocess.check_output(["tmux", "list-panes", "-a", "-F", fmt], text=True)
+    panes = {p: (alt, label, cwd) for p, alt, label, cwd in
+             (line.split("\t", 3) for line in raw.splitlines())}
+    files = {}
+    for label, job in batches(panes):
+        try:
+            batch = job.result()
+        except (OSError, ValueError):
+            continue  # Pane or transcript disappeared during the scan.
+        for path in sorted(batch, key=batch.get, reverse=True):
+            if path in files:
+                files[path][1].add(label)
+            else:
+                files[path] = batch[path], {label}
+                print(row(path, *files[path]))
+        sys.stdout.flush()
+
+    # Keep the arrival order too, so the final label refresh can leave an
+    # active search or selection in place.
+    directory = os.environ["MEDIA_DIR"]
+    rows = {path: row(path, *info) for path, info in files.items()}
+    orders = {
+        "stream": rows,
+        "path": sorted(rows, key=str.casefold),
+        "newest": sorted(rows, key=lambda p: (-files[p][0], p)),
+    }
+    for name, order in orders.items():
+        with open(os.path.join(directory, name), "w") as out:
+            for path in order:
+                print(rows[path], file=out)
+    os.rename(directory, directory + ".ready")
 
 
 def kind(path):
@@ -221,7 +514,7 @@ def preview(path, panes):
             print("Preview unavailable")
 
 
-def pick(files):
+def pick():
     # A popup has no pixel dimensions of its own. Use the attached client's
     # terminal and cell size instead of the server's inherited Kitty variables.
     fmt = "#{client_termname},#{window_cell_width},#{window_cell_height}"
@@ -232,38 +525,46 @@ def pick(files):
     if term == "xterm-kitty":
         os.environ.pop("NO_COLOR", None)  # Foreground colors encode Kitty image IDs.
     script = shlex.quote(os.path.abspath(__file__))
-    query = ""
-    by_path = False
-    while True:
-        order = sorted(files, key=str.casefold if by_path else lambda p: (-files[p][0], p))
-        rows = "\n".join(row(path, *files[path]) for path in order)
+    # Let fzf own the scan so accepting or cancelling also stops its workers.
+    # Ctrl-S can switch fields mid-scan. Once loaded, also switch sort order.
+    refresh = """[ -d "$MEDIA_DIR.ready" ] || exit 0
+        if [ ! -s "$MEDIA_DIR.ready/newest" ]; then
+            echo 'change-prompt(No readable media found · Esc to close › )'
+        elif [ "$FZF_KEY" != ctrl-s ] && { [ "$FZF_POS" -gt 1 ] || [ -n "$FZF_QUERY" ]; }; then
+            echo 'change-prompt(Media · arrival order › )+reload-sync(cat "$MEDIA_DIR.ready/stream")'
+        elif [ "$FZF_WITH_NTH" = 2 ]; then
+            echo 'change-prompt(Media · path › )+reload-sync(cat "$MEDIA_DIR.ready/path")'
+        else
+            echo 'change-prompt(Media · newest first › )+reload-sync(cat "$MEDIA_DIR.ready/newest")'
+        fi"""
+    with tempfile.TemporaryDirectory(prefix="tmux-media-") as tmp:
+        directory = os.path.join(tmp, "rows")
+        os.mkdir(directory)
         result = subprocess.run([
             "fzf", "--ansi", "--cycle", "--no-sort", "--layout=reverse", "--delimiter=\t",
-            "--prompt=Media › ", "--info=inline-right", "--print-query", "--query", query,
-            "--with-nth=2" if by_path else "--with-nth=1..",
-            "--expect=ctrl-s,ctrl-y", "--accept-nth=2",
-            "--header=Enter open · ^O open & stay · ^Y copy\n^S sort · " + ("path" if by_path else "newest first"),
+            "--prompt=Media · scanning… › ", "--info=inline-right", "--with-nth=1..",
+            "--expect=ctrl-y", "--accept-nth=2",
+            "--header=Enter open · ^O open & stay · ^Y copy · ^S sort",
             "--preview", f"{script} --preview {{2}} {{3}}",
             "--preview-window=right,55%,wrap,border-left,<48(down,60%,wrap,border-top)",
             "--bind", f"ctrl-o:execute-silent({script} --open {{2}})",
-        ], input=rows, stdout=subprocess.PIPE, text=True)
-        if result.returncode:
-            return
-        query, key, *selection = result.stdout.splitlines()
-        if key == "ctrl-s":
-            by_path = not by_path
-            continue
-        if not selection:
-            return
-        path = selection[0]
-        if key == "ctrl-y":
-            subprocess.run(["tmux", "load-buffer", "-w", "-"], input=path.encode())
-            if shutil.which("xclip") and os.getenv("DISPLAY"):
-                subprocess.run(["xclip", "-selection", "clipboard"], input=path.encode(),
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            open_file(path)
+            "--bind", f"start:reload:{script} --scan",
+            "--bind", "load:unbind(load)+transform:" + refresh,
+            "--bind", "ctrl-s:change-with-nth(2|1..)+transform:" + refresh,
+        ], env=dict(os.environ, MEDIA_DIR=directory), stdout=subprocess.PIPE, text=True)
+    if result.returncode:
         return
+    key, *selection = result.stdout.splitlines()
+    if not selection:
+        return
+    path = selection[0]
+    if key == "ctrl-y":
+        subprocess.run(["tmux", "load-buffer", "-w", "-"], input=path.encode())
+        if shutil.which("xclip") and os.getenv("DISPLAY"):
+            subprocess.run(["xclip", "-selection", "clipboard"], input=path.encode(),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        open_file(path)
 
 
 def open_file(path):
@@ -277,13 +578,10 @@ def main():
         preview(*sys.argv[2:])
     elif sys.argv[1:2] == ["--open"]:
         open_file(sys.argv[2])
+    elif sys.argv[1:2] == ["--scan"]:
+        scan()
     else:
-        print("Looking for media in tmux scrollback…", flush=True)
-        files = snapshot()
-        if files:
-            pick(files)
-        else:
-            input("No readable media files found. Press Enter to close.")
+        pick()
 
 
 if __name__ == "__main__":

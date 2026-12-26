@@ -39,7 +39,7 @@ record() {
     exec {lock_fd}>&-
 }
 
-list_projects() {
+project_rows() {
     local mode=$1 week timestamp path name opened
     if [[ $mode == recent ]]; then
         [[ -f $history_file ]] || return 0
@@ -56,6 +56,35 @@ list_projects() {
             sort -u |
             while IFS= read -r path; do printf '%s\t%s\n' "$path" "$path"; done
     fi
+}
+
+list_projects() {
+    # Read the prefix+N records once per reload, including directories deeper
+    # than the picker lists. Count each note once for every ancestor.
+    project_rows "$1" | python3 -c '
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+
+counts = Counter()
+for file in Path(sys.argv[1]).glob("*.json"):
+    try:
+        data = json.loads(file.read_text(encoding="utf-8"))
+        cwd = Path(data["cwd"])
+        notes = data["notes"]
+    except (OSError, ValueError, KeyError, TypeError):
+        continue
+    if cwd.is_absolute() and isinstance(notes, list) and notes:
+        for folder in (cwd, *cwd.parents):
+            counts[folder] += len(notes)
+
+for row in sys.stdin:
+    path, label = row.split("\t", 1)
+    count = counts[Path(path)]
+    badge = f"󰎞 {count}" if count else ""
+    sys.stdout.write(f"{path}\t{badge}\t{label}")
+' "${XDG_DATA_HOME:-$HOME/.local/share}/tmux/notes"
 }
 
 session_path() {
@@ -137,7 +166,7 @@ case ${1:-} in
         mode=all
         selection=$(
             list_projects "$mode" |
-                fzf --delimiter=$'\t' --with-nth=2.. --query="$*" --border \
+                fzf --delimiter=$'\t' --with-nth=2.. --nth=2.. --query="$*" --border \
                     --prompt="$mode> " --header='Alt-R recent week | Alt-A all | Alt-M multi | Alt-S single | Tab select | Enter open' \
                     --bind="alt-r:clear-multi+reload($quoted_script list recent)+change-prompt(recent> )" \
                     --bind="alt-a:clear-multi+reload($quoted_script list all)+change-prompt(all> )" \
