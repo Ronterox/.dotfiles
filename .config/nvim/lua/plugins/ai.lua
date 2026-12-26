@@ -6,6 +6,7 @@ return {
 	-- wakes it in ~3s, like a cold start. Log: stdpath('log')/llama-server.log
 	{
 		'ggml-org/llama.vim',
+		enabled = false,
 		-- TermEnter: terminal mode has its own client (rontero/llama_term.lua)
 		-- but needs the server started here.
 		event = { 'InsertEnter', 'TermEnter' },
