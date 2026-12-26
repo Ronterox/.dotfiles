@@ -427,24 +427,26 @@ alias aptg='apt upgrade'
 #   SWAP     the part of TOTAL that is in swap.
 #   WHERE    the systemd unit it lives in. A service was started on purpose;
 #            "terminal" means a shell launched it and it outlived that shell,
-#            so it is likely leftover (marked with <-).
+#            so it is likely leftover (marked with <-). So is any tmux server
+#            other than the default one (tmux -L/-S, usually from tests).
 #   BIGGEST  the single process eating most of the tree, when it isn't the root
 #            (e.g. gnome-session is really just AppCenter's update service).
 # RSS counts shared memory once per process, so totals run slightly high.
 # Colors: red >= 500MB, yellow >= 200MB; green = service, yellow = terminal.
 memhogs() {
-    local min_mb=${1:-50} min_hours=${2:-1} roots
+    local min_mb=${1:-50} min_hours=${2:-1} roots main_tmux
     local red="" yellow="" green="" dim="" bold="" reset=""
     if [ -t 1 ]; then   # colors only when printing to a terminal
         red=$'\e[31m' yellow=$'\e[33m' green=$'\e[32m' dim=$'\e[2m' bold=$'\e[1m' reset=$'\e[0m'
     fi
     roots="1,$(pgrep -u "$USER" -x systemd | paste -sd,)"
+    main_tmux=$(env -u TMUX tmux display-message -p '#{pid}' 2>/dev/null)
 
     printf "%s%7s %7s %6s %-8s %-22s %-26s %s%s\n" "$bold" TOTAL SWAP AGE PID NAME WHERE BIGGEST "$reset"
 
     # Each line goes out as "SIZE_KB<tab>text" so sort can order it, then the key is cut off.
     ps -eo pid=,ppid=,user=,tty=,etimes=,rss=,args= | awk \
-        -v roots="$roots" -v me="$USER" \
+        -v roots="$roots" -v me="$USER" -v main_tmux="$main_tmux" \
         -v min_kb=$((min_mb * 1024)) -v min_s=$((min_hours * 3600)) \
         -v R="$red" -v Y="$yellow" -v G="$green" -v D="$dim" -v B="$bold" -v N="$reset" '
 
@@ -517,8 +519,8 @@ memhogs() {
             } else if (match(unit, /-[0-9]+\.scope$/)) {
                 where = "terminal"; color = Y
                 term_pid = substr(unit, RSTART + 1, RLENGTH - 7)
-                # the terminal itself and tmux are meant to be there
-                if (top != term_pid && nm != "tmux") flag = R "  <- leftover?" N
+                # the terminal itself and the default tmux server are meant to be there
+                if (top != term_pid && top != main_tmux) flag = R "  <- leftover?" N
             } else {
                 where = unit
             }
