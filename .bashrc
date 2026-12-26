@@ -453,6 +453,7 @@ memhogs() {
     # Readable name from a command line: the npm package if it is one,
     # "interpreter script" for node/python, else the binary name.
     function name(cmd,   tok, base) {
+        sub(/node_modules\/\.bin\//, "node_modules/", cmd)
         if (match(cmd, /node_modules\/(@[^\/ ]+\/)?[^\/ ]+/))
             return substr(cmd, RSTART + 13, RLENGTH - 13)
         split(cmd, tok, " ")
