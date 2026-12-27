@@ -648,6 +648,218 @@ Background process trees and tmux panes by RAM + swap, heaviest first. \"<- left
     }' | sort -t$'\t' -k1,1rn -k2,2n | cut -f3-
 }
 
+# cpuhogs [-h] [MIN_CPU=5] [SECS=2]
+# What is burning CPU right now, as process trees cut down to the busy branches,
+# heaviest tree first. 100% = one full core.
+#   NOW   CPU of the process plus everything under it, measured over SECS seconds
+#         (ps only knows the average since the process started). Commands too
+#         short-lived to be listed are charged to the process that ran them.
+#   AVG   the process's own average since it started. NOW and AVG both near 100%
+#         on something old means it has been spinning all along ("nonstop").
+#   TIME  CPU time the process has used in total. Hours of it on something that
+#         should be idle means it got stuck at some point, even if AVG looks low.
+# Dim lines are only the way down to a hog. A tmux pane is tagged [session:window].
+# A tree that lost its terminal gets a line saying who launched it, read from the
+# CLAUDE_PID / TMUX_PANE it inherited. "leftover?" means that launcher is gone too.
+cpuhogs() {
+    local usage="Usage: cpuhogs [-h] [MIN_CPU=5] [SECS=2]
+Busy process trees, heaviest first (100% = one core). \"leftover?\" marks likely strays.
+  cpuhogs        at least 5%, measured over 2 seconds
+  cpuhogs 50     at least 50%
+  cpuhogs 1 10   at least 1%, measured over 10 seconds"
+    case ${1:-} in -h|--help) echo "$usage"; return ;; esac
+    local min_cpu=${1:-5} secs=${2:-2} width=200 roots main_tmux
+    if [[ ! $min_cpu =~ ^[0-9]+$ || ! $secs =~ ^[1-9][0-9]*$ ]]; then
+        echo "$usage" >&2
+        return 2
+    fi
+    local red="" yellow="" green="" dim="" bold="" reset=""
+    if [ -t 1 ]; then   # colors and trimming only when printing to a terminal
+        red=$'\e[31m' yellow=$'\e[33m' green=$'\e[32m' dim=$'\e[2m' bold=$'\e[1m' reset=$'\e[0m'
+        width=${COLUMNS:-100}
+    fi
+    roots="1,2,$(pgrep -u "$USER" -x systemd | paste -sd,)"   # 2 = parent of the kernel threads
+    main_tmux=$(env -u TMUX tmux display-message -p '#{pid}' 2>/dev/null)
+
+    {
+        echo @panes; env -u TMUX tmux list-panes -a -F '#{pane_pid} #{pane_id} #{session_name}:#{window_index}' 2>/dev/null
+        echo @before; cat /proc/uptime /proc/[0-9]*/stat 2>/dev/null
+        sleep "$secs"
+        echo @after; cat /proc/uptime /proc/[0-9]*/stat 2>/dev/null
+        echo @ps; ps -eo pid=,user=,tty=,args=
+    } | awk \
+        -v roots="$roots" -v me="$USER" -v home="$HOME" -v main_tmux="$main_tmux" \
+        -v min="$min_cpu" -v width="$width" -v hz="$(getconf CLK_TCK)" -v cores="$(nproc)" \
+        -v R="$red" -v Y="$yellow" -v G="$green" -v D="$dim" -v B="$bold" -v N="$reset" '
+
+    # Command line without the folder of the binary, and with ~ for $HOME
+    function label(pid,   cmd, first, rest, i) {
+        cmd = (pid in args) ? args[pid] : comm[pid]
+        if (cmd !~ /^\//) return cmd
+        first = cmd; sub(/ .*/, "", first)
+        rest = substr(cmd, length(first) + 1)
+        if (first ~ /claude.*\/[0-9.]+$/) first = "claude"   # versioned binary
+        sub(/.*\//, "", first)
+        while (i = index(rest, home "/")) rest = substr(rest, 1, i - 1) "~" substr(rest, i + length(home))
+        return first rest
+    }
+
+    # Seconds -> "45s", "12m", "3.4h", "9.5d"
+    function ago(s) {
+        return s < 60 ? int(s) "s" : s < 3600 ? int(s / 60) "m" : s < 86400 ? sprintf("%.1fh", s / 3600) : sprintf("%.1fd", s / 86400)
+    }
+
+    # Last part of the cgroup: the systemd unit the process lives in
+    function unit_of(pid,   f, u) {
+        f = "/proc/" pid "/cgroup"; getline u < f; close(f)
+        sub(/.*\//, "", u)
+        return u
+    }
+
+    # Fill env[] with what the process was started with
+    function read_env(pid,   f, line, eq, old_rs) {
+        delete env
+        f = "/proc/" pid "/environ"; old_rs = RS; RS = "\0"
+        while ((getline line < f) > 0)
+            if (eq = index(line, "=")) env[substr(line, 1, eq - 1)] = substr(line, eq + 1)
+        close(f); RS = old_rs
+    }
+
+    # Who launched a tree that no longer hangs from a terminal; "" if there is nothing to tell.
+    # Sets stray when that launcher is gone.
+    function origin(top,   unit, term_pid, pane, claude, srv) {
+        stray = 0
+        if (owner[top] != me || top in is_root) return ""
+        unit = unit_of(top)
+        if (!match(unit, /-[0-9]+\.scope$/)) return ""
+        term_pid = substr(unit, RSTART + 1, RLENGTH - 7)
+        # the terminal itself and the default tmux server are meant to be there
+        if (top == term_pid || top == main_tmux) return ""
+        if (tty[top] != "?" && (session[top] in start)) return ""
+
+        read_env(top)
+        # part of the desktop login (keyring, ssh-agent), not launched from a terminal
+        if (unit ~ /^session-/ && env["CLAUDE_PID"] == "" && env["TMUX_PANE"] == "" && !("TERM" in env)) return ""
+        split(env["TMUX"], srv, ",")
+        if (srv[2] == main_tmux) pane = pane_name[env["TMUX_PANE"]]
+        claude = env["CLAUDE_PID"]
+        if (claude != "") {
+            # an older process, or the pid now belongs to something else
+            if ((claude in start) && start[claude] <= start[top])
+                return "started by claude " claude (pane ? " in " pane : "") ", which is still running"
+            stray = 1
+            return "the claude that started it has exited" (pane ? " (was in " pane ")" : "")
+        }
+        if (pane) return "started from " pane ", pane still open but its parent exited"
+        stray = 1
+        return env["TMUX_PANE"] ? "the tmux pane it came from is closed" : "the shell that started it has exited"
+    }
+
+    # Print the process and its busy children, heaviest first
+    function show(pid, depth,   text, tag, plain, c, room, i, j, n, k, tmp, hot) {
+        life = uptime - start[pid] / hz
+        avg = life > 0 ? 100 * cpu[pid] / hz / life : 0
+        if (own[pid] > big_own) { big_own = own[pid]; big = pid }
+
+        if (pid in pane_of) { plain = plain " [" pane_of[pid] "]"; tag = tag " " B "[" pane_of[pid] "]" N }
+        if (depth == 0 && (i = unit_of(pid)) ~ /\.service$/) { plain = plain " [" i "]"; tag = tag " " G "[" i "]" N }
+        if (reaped[pid] >= min && reaped[pid] > own[pid] / 2) { i = " (short-lived commands)"; plain = plain i; tag = tag Y i N }
+        if (own[pid] >= 80 && avg >= 80 && life >= 600) { i = " nonstop for " ago(life); plain = plain i; tag = tag R i N }
+
+        text = label(pid)
+        room = width - 40 - 2 * depth - length(plain)
+        if (room < 12) room = 12
+        if (length(text) > room) text = substr(text, 1, room - 1) "…"
+        c = own[pid] < min ? D : own[pid] >= 80 ? R : own[pid] >= 30 ? Y : ""
+        printf "%s%5d%%  %4d%%  %5s  %6s  %-8s %*s%s%s%s\n", c, total[pid] + 0.5, avg + 0.5, ago(cpu[pid] / hz), ago(life), pid, \
+            2 * depth, depth ? "└ " : "", text, N, tag
+
+        if (pid in is_root) return
+        n = 0
+        for (i = 1; i <= kids[pid]; i++) if (total[kid[pid, i]] >= min) hot[++n] = kid[pid, i]
+        for (i = 2; i <= n; i++)
+            for (j = i; j > 1 && total[hot[j]] > total[hot[j-1]]; j--) { tmp = hot[j]; hot[j] = hot[j-1]; hot[j-1] = tmp }
+        for (k = 1; k <= n; k++) show(hot[k], depth + 1)
+    }
+
+    BEGIN { nroots = split(roots, r, ","); for (i = 1; i <= nroots; i++) if (r[i] != "") is_root[r[i]] = 1 }
+
+    /^@(panes|before|after|ps)$/ { part = $0; next }
+
+    part == "@panes" { id = $2; p = $1; sub(/^[^ ]+ [^ ]+ /, ""); pane_name[id] = $0; pane_of[p] = $0; next }
+
+    part == "@ps" {
+        p = $1; owner[p] = $2; tty[p] = $3
+        sub(/^ *([^ ]+ +){3}/, ""); args[p] = $0
+        next
+    }
+
+    NF == 2 { if (part == "@before") uptime0 = $1; else uptime = $1; next }
+
+    {   # /proc/PID/stat; the name in (...) may hold spaces, so split what follows it
+        p = $1; rest = $0; sub(/.*\) /, "", rest); split(rest, f, " ")
+        if (part == "@before") {
+            parent0[p] = f[2]; start0[p] = f[20]; cpu0[p] = f[12] + f[13]; reaped0[p] = f[14] + f[15]
+        } else {
+            parent[p] = f[2]; session[p] = f[4]; start[p] = f[20]; cpu[p] = f[12] + f[13]; dead[p] = f[14] + f[15]
+            comm[p] = $0; sub(/^[^(]*\(/, "", comm[p]); sub(/\) [^)]*$/, "", comm[p])
+        }
+    }
+
+    END {
+        span = (uptime - uptime0) * hz / 100   # ticks that make 1%
+
+        # When a process ends, its lifetime CPU moves to the parent that waited for it.
+        # Take off what it had already used before we started measuring.
+        for (p in parent0) if (!(p in parent)) {
+            for (up = parent0[p]; (up in parent0) && !(up in parent); up = parent0[up]);
+            old[up] += cpu0[p] + reaped0[p]
+        }
+        for (p in parent) {
+            if (start0[p] != start[p]) cpu0[p] = reaped0[p] = 0   # new since the first look
+            reaped[p] = (dead[p] - reaped0[p] - old[p]) / span
+            # more to take off than arrived: it was orphaned first, so systemd got it
+            if (reaped[p] < 0) { orphaned -= reaped[p]; reaped[p] = 0 }
+            # more than the machine can do: a long job ended during the first look, its past is in here
+            if (reaped[p] > cores * 100) reaped[p] = 0
+        }
+        for (i = nroots; i >= 1; i--) if ((p = r[i]) in parent) {   # systemd --user adopts before init does
+            x = reaped[p] < orphaned ? reaped[p] : orphaned
+            reaped[p] -= x; orphaned -= x
+        }
+        for (p in parent) {
+            own[p] = (cpu[p] - cpu0[p]) / span + reaped[p]
+            all += own[p]
+            kid[parent[p], ++kids[parent[p]]] = p
+            for (up = p; ; up = parent[up]) {
+                total[up] += own[p]
+                if ((up in is_root) || (parent[up] in is_root) || !(parent[up] in parent)) break
+            }
+        }
+
+        n = 0
+        for (p in parent)
+            if (total[p] >= min && ((p in is_root) || (parent[p] in is_root) || !(parent[p] in parent))) tops[++n] = p
+        for (i = 2; i <= n; i++)
+            for (j = i; j > 1 && total[tops[j]] > total[tops[j-1]]; j--) { tmp = tops[j]; tops[j] = tops[j-1]; tops[j-1] = tmp }
+
+        printf "%s%6s  %5s  %5s  %6s  %-8s %s%s\n", B, "NOW", "AVG", "TIME", "AGE", "PID", "COMMAND", N
+        for (t = 1; t <= n; t++) {
+            top = tops[t]; big_own = -1
+            show(top, 0)
+            shown += total[top]
+            if ((why = origin(top)) == "") continue
+            cwd = ""; cmd = "readlink /proc/" big "/cwd 2>/dev/null"; cmd | getline cwd; close(cmd)
+            if (index(cwd, home) == 1) cwd = "~" substr(cwd, length(home) + 1)
+            if (stray) leftover += total[top]
+            printf "%40s%s%s%s\n", "", stray ? R "<- leftover? " N : "", D why, (cwd ? "; in " cwd : "") N
+        }
+        printf "%s------%s\n", D, N
+        printf "%5d%% %sshown%s   %d%% %sleftover?%s   %d%% %swhole machine, of %d%% (%d cores)%s\n", \
+            shown + 0.5, B, N, leftover + 0.5, R, N, all + 0.5, B, cores * 100, cores, N
+    }'
+}
+
 # ------------------- Git -------------------
 
 # Interesting git commands
