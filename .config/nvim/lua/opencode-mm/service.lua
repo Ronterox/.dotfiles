@@ -8,6 +8,7 @@ local M = {}
 
 M.state = {
 	last_start_attempt = 0,
+	started_pid = nil, -- the service this Neovim started, stopped when it exits
 }
 
 local START_COOLDOWN_MS = 30000
@@ -67,8 +68,41 @@ local function opencode_exe()
 	return exe
 end
 
+--- Is a process other than this Neovim's own requests connected to the service?
+local function has_other_clients(info)
+	local port = info.url:match(":(%d+)")
+	if not port then
+		return true
+	end
+	local ok, out = pcall(function()
+		return vim.system({ "ss", "-Htnp", "state", "established", "dport", "=", ":" .. port }, { text = true }):wait(1000)
+	end)
+	if not ok or out.code ~= 0 then
+		return true
+	end
+	for pid in out.stdout:gmatch("pid=(%d+)") do
+		local proc = vim.api.nvim_get_proc(tonumber(pid))
+		if proc and proc.ppid ~= vim.fn.getpid() then
+			return true
+		end
+	end
+	return false
+end
+
+--- Stop the service if this Neovim started it and nobody else is connected.
+--- Another idle Neovim just starts a new one on its next request.
+function M.stop_started(config)
+	local info = M.read(config)
+	if not info or not M.state.started_pid or info.pid ~= M.state.started_pid or has_other_clients(info) then
+		return false
+	end
+	vim.system({ opencode_exe(), "service", "stop" }, { detach = true, stdout = false, stderr = false })
+	return true
+end
+
 --- Start the background service (idempotent) and wait for its state file.
-function M.start()
+--- @param config table|nil `serve` config section
+function M.start(config)
 	local now = vim.uv.now()
 	if now - M.state.last_start_attempt < START_COOLDOWN_MS then
 		return false
@@ -80,7 +114,18 @@ function M.start()
 		{ text = true }
 	):wait(15000)
 
-	return out ~= nil and out.code == 0
+	local started = out ~= nil and out.code == 0
+	local info = started and M.read(config)
+	if info then
+		M.state.started_pid = info.pid
+		vim.api.nvim_create_autocmd("VimLeavePre", {
+			group = vim.api.nvim_create_augroup("OpenCodeService", { clear = true }),
+			callback = function()
+				M.stop_started(config)
+			end,
+		})
+	end
+	return started
 end
 
 --- Resolve the service URL/password from explicit config, service.json, or a
@@ -120,7 +165,7 @@ function M.discover(config)
 	end
 
 	if c.auto_start ~= false then
-		M.start()
+		M.start(c)
 		info = M.read(c)
 		if info then
 			if c.password then
