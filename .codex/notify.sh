@@ -41,6 +41,6 @@ if [[ -n ${TMUX:-} && -n ${TMUX_PANE:-} ]]; then
 		"$(tr '\n' ' ' <<<"$text" | cut -c1-200)" >/dev/null 2>&1
 fi
 # Detached, so quitting Codex doesn't cut the speech short.
-setsid -f speak --voice "$VOICE" --category=finished --theme=codex \
+setsid -f speak --voice "$VOICE" --category=finished --theme=codex --brief \
 	"--title=Codex — $title" "--id=codex-$(field turn-id)" \
 	<<<"${text:-Codex finished.}" >/dev/null 2>&1

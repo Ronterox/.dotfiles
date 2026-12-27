@@ -63,7 +63,7 @@ async function announce(ctx: any, sessionID: string, category: SoundCategory): P
 		// OpenCode loads one plugin instance per location and every instance sees
 		// the same events; `--id` makes speak announce each message only once.
 		const proc = Bun.spawn(
-			[SPEAK, "--voice", VOICE, ...VOICE_FLAGS, `--category=${category}`, "--theme=opencode", `--title=${session.title ?? ""}`, `--id=opencode-${last.id}`],
+			[SPEAK, "--voice", VOICE, ...VOICE_FLAGS, `--category=${category}`, "--theme=opencode", "--brief", `--title=${session.title ?? ""}`, `--id=opencode-${last.id}`],
 			{
 				stdin: new TextEncoder().encode(textOf(last)),
 				stdout: "ignore",
