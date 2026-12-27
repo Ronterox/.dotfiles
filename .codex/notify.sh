@@ -30,9 +30,9 @@ if row=$(sqlite3 -readonly -cmd '.timeout 2000' "$db" \
 	[[ -z $row ]] && exit 0
 fi
 
-# The session's name, or the project folder while it has none.
-title=${row#saved:}
-[[ -z $title ]] && title=$(basename "$(field cwd)")
+# "project - session name", or only the project folder while it has no name.
+name=${row#saved:}
+title="$(basename "$(field cwd)")${name:+ - $name}"
 
 text=$(field last-assistant-message)
 # Add this pane to the tmux queue (prefix + O, session picker), like Claude's hook.
@@ -42,5 +42,5 @@ if [[ -n ${TMUX:-} && -n ${TMUX_PANE:-} ]]; then
 fi
 # Detached, so quitting Codex doesn't cut the speech short.
 setsid -f speak --voice "$VOICE" --category=finished --theme=codex --brief \
-	"--title=Codex — $title" "--id=codex-$(field turn-id)" \
+	"--title=$title" "--id=codex-$(field turn-id)" \
 	<<<"${text:-Codex finished.}" >/dev/null 2>&1

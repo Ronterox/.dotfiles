@@ -44,6 +44,14 @@ function textOf(message: any): string {
 		.join("")
 }
 
+// "project - session title", or only the project folder while OpenCode still has
+// its placeholder title ("New session - <date>").
+function titleOf(session: any): string {
+	const project = path.basename(session.location?.directory ?? session.directory ?? "")
+	const title = /^New session - \d{4}-/.test(session.title ?? "") ? "" : session.title
+	return [project, title].filter(Boolean).join(" - ")
+}
+
 async function announce(ctx: any, sessionID: string, category: SoundCategory): Promise<void> {
 	if (running.has(sessionID)) return
 	running.add(sessionID)
@@ -63,7 +71,7 @@ async function announce(ctx: any, sessionID: string, category: SoundCategory): P
 		// OpenCode loads one plugin instance per location and every instance sees
 		// the same events; `--id` makes speak announce each message only once.
 		const proc = Bun.spawn(
-			[SPEAK, "--voice", VOICE, ...VOICE_FLAGS, `--category=${category}`, "--theme=opencode", "--brief", `--title=${session.title ?? ""}`, `--id=opencode-${last.id}`],
+			[SPEAK, "--voice", VOICE, ...VOICE_FLAGS, `--category=${category}`, "--theme=opencode", "--brief", `--title=${titleOf(session)}`, `--id=opencode-${last.id}`],
 			{
 				stdin: new TextEncoder().encode(textOf(last)),
 				stdout: "ignore",

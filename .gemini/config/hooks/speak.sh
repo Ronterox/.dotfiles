@@ -76,10 +76,11 @@ if [[ $category != error && $(field fullyIdle) == false ]]; then
 	step+=${step:+-stalled}
 fi
 
-# The session's title, or the project folder while it has none.
-title=$(sqlite3 -readonly "$HOME/.gemini/antigravity-cli/conversation_summaries.db" \
+# "project - session title", or only the project folder while it has no title.
+name=$(sqlite3 -readonly "$HOME/.gemini/antigravity-cli/conversation_summaries.db" \
 	"SELECT title FROM conversation_summaries WHERE conversation_id = '${id//\'/}'" 2>/dev/null)
-[[ -z $title ]] && title=$(basename "$(field cwd)")
+cwd=$(readlink "/proc/$agy_pid/cwd")
+title="$(basename "${cwd:-$(field cwd)}")${name:+ - $name}"
 
 # Add this pane to the tmux queue (prefix + O, session picker), like Claude's hook.
 if [[ -n ${TMUX:-} && -n ${TMUX_PANE:-} ]]; then
@@ -97,5 +98,5 @@ key=()
 [[ $category != error && -n $step ]] && key=("--id=agy-$id-$step")
 
 exec speak --voice "$VOICE" \
-	"--category=$category" --theme=agy --brief "--title=agy — $title$note" "${key[@]}" \
+	"--category=$category" --theme=agy --brief "--title=$title$note" "${key[@]}" \
 	<<<"${text:-agy finished.}"
