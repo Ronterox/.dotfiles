@@ -1499,6 +1499,9 @@ export SDKMAN_DIR="$HOME/.sdkman"
 export PATH=$HOME/.opencode/bin:$PATH
 
 # Custom
+# Its helper and Chrome otherwise stay up until `agent-browser close`
+export AGENT_BROWSER_IDLE_TIMEOUT_MS=1800000   # 30 minutes
+
 export DOINGO_PATH="$HOME/Documents/Projects/MarkdownProjects/ANX/doing"
 
 [ -f ~/.fzf.bash ] && source ~/.fzf.bash
