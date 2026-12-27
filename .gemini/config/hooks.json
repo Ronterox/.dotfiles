@@ -1,0 +1,11 @@
+{
+  "speak": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "~/.gemini/config/hooks/speak.sh",
+        "timeout": 10
+      }
+    ]
+  }
+}
