@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# aiplugs - switch MCP servers on for one AI CLI session, without touching config files.
+# aiplugs - switch MCP servers on, or set the auto-compact size, for one AI CLI session, without touching config files.
 #
 #   aiplugs list                                   show the plugins defined below
 #   aiplugs flavor CMD [ARGS...]                   print claude|codex|opencode|agy, or fail if unsupported
-#   aiplugs [-p NAME[,NAME...]]... [-n] [--] CMD [ARGS...]
+#   aiplugs [-p NAME[,NAME...]]... [-k N] [-n] [--] CMD [ARGS...]
 #   AIPLUGS=playwright aiplugs CMD [ARGS...]       same, plugins from the environment
 #
 #   -p, --plug NAME   enable a plugin (repeatable, or comma-separated)
+#   -k, --compact N   auto-compact the conversation at N thousand tokens (250 = 250k)
 #   -n, --dry-run     print the final command instead of running it
 #
 # CMD decides how the plugins are injected:
@@ -15,8 +16,13 @@
 #   opencode*, ocm      OPENCODE_CONFIG_CONTENT=<json> + --standalone
 #                       (the shared background service ignores a client's env)
 #   agy*                --add-dir <cache-dir> (each with .agents/mcp_config.json)
+# ... and how the auto-compact size is (opencode has no -k support):
+#   claude*, clother*   --settings=<json> with CLAUDE_CODE_AUTO_COMPACT_WINDOW; clother overwrites or drops the
+#                       plain variable. Claude Code compacts about 33k before this size. Minimum 100.
+#   codex*              -c model_auto_compact_token_limit, plus -c model_context_window when needed
+#   agy*                AGY_CLI_AUTO_COMPACT_OVERRIDE
 # Leading VAR=value words in CMD are exported (VAR=~/x expands ~), so "HTTPS_PROXY=... clother-native" works.
-# With no plugins selected, CMD runs untouched.
+# With no plugins and no -k, CMD runs untouched.
 set -euo pipefail
 
 # ── Plugins ─────────────────────────────────────────────────────────────────
@@ -68,7 +74,7 @@ flavor_of() {
 
 main() {
     local -a names=() more=() cmd=() inject=()
-    local dry=false
+    local dry=false compact=""
 
     [[ ${1-} == flavor ]] && {
         shift
@@ -93,6 +99,8 @@ main() {
         case $1 in
             -p|--plug) (($# > 1)) || die "$1 needs a name"; IFS=, read -r -a more <<< "$2"; names+=("${more[@]}"); shift 2 ;;
             --plug=*) IFS=, read -r -a more <<< "${1#*=}"; names+=("${more[@]}"); shift ;;
+            -k|--compact) (($# > 1)) || die "$1 needs a number"; compact=$2; shift 2 ;;
+            --compact=*) compact=${1#*=}; shift ;;
             -n|--dry-run) dry=true; shift ;;
             -h|--help) usage; return ;;
             --) shift; break ;;
@@ -126,8 +134,29 @@ main() {
         plugs+=("$n")
     done
 
+    if [[ -n $compact ]]; then
+        [[ $compact =~ ^[1-9][0-9]{0,3}[kK]?$ ]] || die "bad auto-compact size '$compact': give thousands of tokens, 250 = 250k"
+        compact=${compact%[kK]}
+        case $(flavor_of "${cmd[0]}") in
+            claude)
+                ((compact >= 100)) || die "Claude Code can't auto-compact below 100k"
+                inject+=("--settings={\"env\":{\"CLAUDE_CODE_AUTO_COMPACT_WINDOW\":\"${compact}000\"}}")
+                ;;
+            codex)
+                inject+=(-c "model_auto_compact_token_limit=${compact}000")
+                # Codex caps the limit at 90% of the context window, which is 272k by default on most models.
+                ((compact <= 244)) || inject+=(-c "model_context_window=$(((compact * 10 + 8) / 9))000")
+                ;;
+            agy)
+                export AGY_CLI_AUTO_COMPACT_OVERRIDE=${compact}K
+                env_words+=("AGY_CLI_AUTO_COMPACT_OVERRIDE=${compact}K")
+                ;;
+            *) die "don't know how to set the auto-compact size of '${cmd[0]}' (supported: claude*, clother*, codex*, agy*)" ;;
+        esac
+    fi
+
     if ((${#plugs[@]})); then
-        local flavor specs=()
+        local flavor specs=() mcp=()
         flavor=$(flavor_of "${cmd[0]}") || die "don't know how to add MCP servers to '${cmd[0]}' (supported: claude*, clother*, codex*, opencode*, ocm, agy*)"
         for n in "${plugs[@]}"; do
             specs+=("$(jq -n --arg n "$n" --argjson s "$(plugin_spec "$n")" '{($n): $s}')")
@@ -137,17 +166,18 @@ main() {
 
         case $flavor in
             claude)
-                inject=("--mcp-config=$(jq -c '{mcpServers: map_values(
+                inject+=("--mcp-config=$(jq -c '{mcpServers: map_values(
                     if .url then {type: "http", url}
                     else {type: "stdio", command, args, env} end)}' <<< "$all")")
                 ;;
             codex)
-                mapfile -t inject < <(jq -r 'to_entries[] | .key as $k | .value
+                mapfile -t mcp < <(jq -r 'to_entries[] | .key as $k | .value
                     | (if .url then ["url=\(.url | tojson)"]
                        else ["command=\(.command | tojson)", "args=\(.args | tojson)"] end)
                       + (if .env == {} then [] else
                           ["env={\(.env | to_entries | map("\(.key)=\(.value | tojson)") | join(","))}"] end)
                     | .[] | "-c", "mcp_servers.\($k).\(.)"' <<< "$all")
+                inject+=("${mcp[@]}")
                 ;;
             opencode)
                 local oc
@@ -177,9 +207,9 @@ main() {
                 done
                 ;;
         esac
-        # Flags go right after the program so they bind to it, not to a prompt or subcommand.
-        cmd=("${cmd[0]}" "${inject[@]}" "${cmd[@]:1}")
     fi
+    # Flags go right after the program so they bind to it, not to a prompt or subcommand.
+    cmd=("${cmd[0]}" "${inject[@]}" "${cmd[@]:1}")
 
     if $dry; then
         local -a out=("${env_words[@]}" "${cmd[@]}")

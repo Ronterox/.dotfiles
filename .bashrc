@@ -931,23 +931,70 @@ _cc_rows() {
     done
 }
 
-# _cc_recall FILE [any] - the value saved for $PWD in FILE; with "any", fall back to the newest one.
+# _cc_recall FILE [any] [KEY] - the value saved for KEY ($PWD) in FILE; with "any", fall back to the newest one.
 _cc_recall() {
-    awk -F'\t' -v d="$PWD" -v any="${2-}" '$1 == d {v = $2; hit = 1} {newest = $2}
+    awk -F'\t' -v d="${3-$PWD}" -v any="${2-}" '$1 == d {v = $2; hit = 1} {newest = $2}
         END {print hit ? v : (any ? newest : "")}' "$1" 2>/dev/null
 }
 
-# _cc_remember FILE VALUE - save VALUE for $PWD in FILE, as its newest line.
+# _cc_remember FILE VALUE [KEY] - save VALUE for KEY ($PWD) in FILE, as its newest line.
 _cc_remember() {
     mkdir -p "${1%/*}"
-    { awk -F'\t' -v d="$PWD" '$1 != d' "$1" 2>/dev/null; printf '%s\t%s\n' "$PWD" "$2"; } > "$1.tmp" &&
+    { awk -F'\t' -v d="${3-$PWD}" '$1 != d' "$1" 2>/dev/null; printf '%s\t%s\n' "${3-$PWD}" "$2"; } > "$1.tmp" &&
         mv "$1.tmp" "$1"
+}
+
+# _cc_compact COMMAND [N] - print the auto-compact size (thousands of tokens) saved for COMMAND, or save N;
+# an empty N goes back to the CLI's own default.
+_cc_compact() {
+    local state=${XDG_STATE_HOME:-$HOME/.local/state}/aiplugs/cc-compact
+    if (($# > 1)); then _cc_remember "$state" "$2" "$1"
+    else _cc_recall "$state" "" "$1"; fi
+}
+
+# _cc_plugins_footer - the key hints of _cc_plugins' menu; ctrl-t only where aiplugs can set the size.
+_cc_plugins_footer() {
+    local k compact=""
+    k=$(_cc_compact "$CC_CMD")
+    # shellcheck disable=SC2086  # CC_CMD is a command line
+    aiplugs -n -k 100 -- $CC_CMD &>/dev/null && compact="ctrl-t compact ${k:-default}${k:+k} · "
+    printf '%s\n' "tab toggle · ctrl-a all · ${compact}enter launch · esc back"
+}
+
+# _cc_plugins_key KEY [PLUGIN] - the fzf actions KEY triggers in _cc_plugins' menu.
+# ctrl-t turns the search line into the auto-compact input; the prompt tells which of the two is showing.
+_cc_plugins_key() {
+    local ask='compact at K tokens ❯ ' mode=menu err
+    [[ $FZF_PROMPT == "$ask" ]] && mode=input
+    case $1:$mode in
+        change:menu) [[ -n $FZF_QUERY ]] && echo first ;;
+        enter:menu) [[ -z ${2-} ]] && echo clear-selection+accept || echo accept ;;
+        esc:menu) echo abort ;;
+        ctrl-a:menu) echo toggle-all ;;
+        ctrl-a:input) echo beginning-of-line ;;
+        ctrl-t:menu)
+            [[ $(_cc_plugins_footer) == *ctrl-t* ]] &&
+                echo "disable-search+clear-query+change-prompt($ask)+change-footer:250 = 250k · empty = default · enter save · esc cancel"
+            ;;
+        enter:input|esc:input)
+            if [[ $1 == enter ]]; then
+                # shellcheck disable=SC2086  # CC_CMD is a command line
+                if [[ -n $FZF_QUERY ]] && ! err=$(aiplugs -n -k "$FZF_QUERY" -- $CC_CMD 2>&1 >/dev/null); then
+                    echo "change-footer:✗ ${err#aiplugs: }"
+                    return
+                fi
+                _cc_compact "$CC_CMD" "${FZF_QUERY%[kK]}"
+            fi
+            # track-current: the list grows back to full, stay on the same plugin.
+            echo "track-current+change-prompt(❯ )+clear-query+enable-search+refresh-preview+change-footer:$(_cc_plugins_footer)"
+            ;;
+    esac
 }
 
 # _cc_plugins COMMAND - menu of aiplugs plugins for COMMAND; prints the picks comma-separated.
 # Starts on the plugin last picked in this directory (like cc's agent menu); nothing is pre-checked.
 # Enter launches the checked rows, or the row under the cursor if none are; on "none" it launches none.
-# Fails on esc.
+# ctrl-t sets the auto-compact size for COMMAND, kept for its next launches. Fails on esc.
 _cc_plugins() {
     local state=${XDG_STATE_HOME:-$HOME/.local/state}/aiplugs/cc-last
     local last name def out jump="" i=1
@@ -963,16 +1010,21 @@ _cc_plugins() {
     done < <(aiplugs list)
 
     # shellcheck disable=SC2016  # expanded by fzf's shell
-    out=$(printf '%s\n' "${rows[@]}" | CC_CMD=$1 _cc_fzf --multi \
+    out=$(export CC_CMD=$1; export -f _cc_recall _cc_remember _cc_compact _cc_plugins_footer _cc_plugins_key
+        printf '%s\n' "${rows[@]}" | _cc_fzf --multi \
         --list-label=' mcp plugins ' --input-label=" $1 " --preview-label=' enter runs ' \
-        --footer='tab toggle · ctrl-a all · enter launch · esc back' \
+        --footer="$(_cc_plugins_footer)" \
         ${jump:+--bind "$jump"} \
-        --bind 'ctrl-a:toggle-all' \
-        --bind 'enter:transform:[[ -z {2} ]] && echo clear-selection+accept || echo accept' \
+        --bind 'ctrl-a:transform:_cc_plugins_key ctrl-a' \
+        --bind 'enter:transform:_cc_plugins_key enter {2}' \
+        --bind 'esc:transform:_cc_plugins_key esc' \
+        --bind 'ctrl-t:transform:_cc_plugins_key ctrl-t' \
+        --bind 'change:transform:_cc_plugins_key change' \
         --preview 'if [[ -n {2} ]]; then printf "${CC_BOLD}${CC_GREEN}◆ %s${CC_RESET}\n${CC_GRAY}%s${CC_RESET}\n\n" {2} {3}
                    else printf "${CC_GRAY}launch without MCP servers${CC_RESET}\n\n"; fi
                    a=(); for p in {+2}; do [[ -n $p ]] && a+=(-p "$p"); done
-                   aiplugs -n "${a[@]}" -- $CC_CMD | sed "s/\x27 \x27/\x27\n  \x27/g"') || return 1
+                   k=$(_cc_compact "$CC_CMD")
+                   aiplugs -n ${k:+-k "$k"} "${a[@]}" -- $CC_CMD | sed "s/\x27 \x27/\x27\n  \x27/g"') || return 1
     out=$(cut -f2 <<< "$out" | grep -v '^$' | paste -sd, -)
     _cc_remember "$state" "$out"
     printf '%s\n' "$out"
@@ -981,6 +1033,7 @@ _cc_plugins() {
 # cc - pick an AI CLI, then the MCP plugins (aiplugs) to switch on for it.
 #   cc [ARGS...]        ARGS go to the chosen CLI
 #   AIPLUGS=a,b cc      skip the plugin menu and use these
+# The auto-compact size saved with ctrl-t in the plugin menu applies either way.
 # Entries are "command  # description".
 cc() { # Claude code
     local -a kilocli occli claudecli deepseek llamama locallm industry funny rows launch alias_words
@@ -1063,7 +1116,7 @@ cc() { # Claude code
         [[ -n $last_agent && ${rows[i]#*$'\t'} == "$last_agent"$'\t'* ]] && { jump=(--bind "load:pos($((i + 1)))"); break; }
     done
 
-    local row cmd desc group where plugs="" notice=""
+    local row cmd desc group where plugs="" notice="" compact
     while :; do
         row=$(printf '%s\n' "${rows[@]}" | _cc_fzf "${jump[@]}" \
             --list-label=' agents ' --input-label=' cc ' --preview-label=' details ' \
@@ -1084,6 +1137,7 @@ cc() { # Claude code
         break
     done
     _cc_remember "$agent_state" "$cmd"
+    compact=$(_cc_compact "$cmd")
 
     read -r -a launch <<< "$cmd"
     if [[ -n ${BASH_ALIASES[${launch[0]}]-} ]]; then
@@ -1093,12 +1147,13 @@ cc() { # Claude code
 
     printf '%s▶%s %s' "$CC_BOLD$CC_ORANGE" "$CC_RESET" "$cmd"
     [[ -n $plugs ]] && printf '  %s◆ %s%s' "$CC_GREEN" "$plugs" "$CC_RESET"
+    [[ -n $compact ]] && printf '  %scompact %sk%s' "$CC_SKY" "$compact" "$CC_RESET"
     (($#)) && printf '  %s%s%s' "$CC_GRAY" "$*" "$CC_RESET"
     printf '\n'
     if [[ $(type -t "${launch[0]}") == function ]]; then
         "${launch[@]}" "$@"
     else
-        AIPLUGS="" aiplugs ${plugs:+-p "$plugs"} -- "${launch[@]}" "$@"
+        AIPLUGS="" aiplugs ${plugs:+-p "$plugs"} ${compact:+-k "$compact"} -- "${launch[@]}" "$@"
     fi
 }
 
