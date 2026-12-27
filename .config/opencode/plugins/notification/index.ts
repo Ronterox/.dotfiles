@@ -24,8 +24,8 @@ const TERMINAL_EVENTS: readonly string[] = [
 	"session.status",
 ]
 
-// Sessions currently being announced, so a burst of events for the same
-// session only speaks once.
+// Sessions whose last reply is being looked up, so a burst of events for the
+// same session only speaks once.
 const running = new Set<string>()
 // Assistant message already spoken, per session.
 const spoken = new Map<string, string>()
@@ -68,10 +68,14 @@ async function announce(ctx: any, sessionID: string, category: SoundCategory): P
 				stdin: new TextEncoder().encode(textOf(last)),
 				stdout: "ignore",
 				stderr: "ignore",
+				// Its own process group, so quitting OpenCode doesn't silence it.
+				detached: true,
 				env: { ...process.env, PATH: `${home}/.bun/bin:${home}/.local/bin:${process.env.PATH ?? ""}` },
 			},
 		)
-		await proc.exited
+		// Don't wait for it: it may be queued behind other announcements, and this
+		// session's next reply would be skipped meanwhile.
+		proc.unref()
 	} finally {
 		running.delete(sessionID)
 	}
@@ -89,8 +93,7 @@ export default Plugin.define({
 					const data = (event as any).data ?? {}
 					if (event.type === "session.status" && data.status?.type !== "idle") continue
 					if (!data.sessionID) continue
-					// Don't await: an announcement takes seconds of audio and must not
-					// block the event stream for other sessions.
+					// Don't await: it must not block the event stream for other sessions.
 					void announce(ctx, data.sessionID, categoryFor(event.type)).catch((error) => {
 						console.error("[notification]", error)
 					})
