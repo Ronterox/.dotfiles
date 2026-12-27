@@ -423,19 +423,25 @@ alias aptg='apt upgrade'
 # Your background process trees (no terminal attached), heaviest first.
 # A tree is a process sitting right under init/systemd plus all its descendants,
 # so a tiny daemon holding a big headless Chrome shows its real weight.
+# Each tmux pane is a tree of its own, whatever its age. Under it: the AI agents in it
+# (e.g. a claude -p that agy runs) and any process of MIN_MB or more, each
+# with the weight of everything below it, so these lines are part of the pane's TOTAL.
+# A detached job counts under the claude (CLAUDE_PID) or pane (TMUX_PANE) that
+# launched it, as long as that is still there; it is marked "detached".
 #   TOTAL    RAM + swap. Idle processes get pushed to swap, so RAM alone hides them.
 #   SWAP     the part of TOTAL that is in swap.
-#   WHERE    the systemd unit it lives in. A service was started on purpose;
+#   WHERE    the tmux session:window, or the systemd unit it lives in. A service was started on purpose;
 #            "terminal" means a shell launched it and it outlived that shell,
 #            so it is likely leftover (marked with <-). So is any tmux server
 #            other than the default one (tmux -L/-S, usually from tests).
 #   BIGGEST  the single process eating most of the tree, when it isn't the root
 #            (e.g. gnome-session is really just AppCenter's update service).
-# RSS counts shared memory once per process, so totals run slightly high.
+# Memory shared between processes is split among them (PSS), so totals add up. For
+# other users' processes only RSS is readable, which runs high.
 # Colors: red >= 500MB, yellow >= 200MB; green = service, yellow = terminal.
 memhogs() {
     local usage="Usage: memhogs [-h] [MIN_MB=50] [MIN_HOURS=1]
-Background process trees by RAM + swap, heaviest first. \"<- leftover?\" marks likely strays.
+Background process trees and tmux panes by RAM + swap, heaviest first. \"<- leftover?\" marks likely strays.
   memhogs        at least 50MB and 1 hour old
   memhogs 0      any size, at least 1 hour old
   memhogs 200 6  at least 200MB and 6 hours old"
@@ -454,8 +460,11 @@ Background process trees by RAM + swap, heaviest first. \"<- leftover?\" marks l
 
     printf "%s%7s %7s %6s %-8s %-22s %-26s %s%s\n" "$bold" TOTAL SWAP AGE PID NAME WHERE BIGGEST "$reset"
 
-    # Each line goes out as "SIZE_KB<tab>text" so sort can order it, then the key is cut off.
-    ps -eo pid=,ppid=,user=,tty=,etimes=,rss=,args= | awk \
+    # Each tree goes out as "SIZE_KB<tab>LINE_NO<tab>text" so sort can order it, then the keys are cut off.
+    {
+        env -u TMUX tmux list-panes -a -F '@pane #{pane_pid} #{pane_id} #{session_name}:#{window_index}' 2>/dev/null
+        ps -eo pid=,ppid=,user=,tty=,etimes=,rss=,args=
+    } | awk \
         -v roots="$roots" -v me="$USER" -v main_tmux="$main_tmux" \
         -v min_kb=$((min_mb * 1024)) -v min_s=$((min_hours * 3600)) \
         -v R="$red" -v Y="$yellow" -v G="$green" -v D="$dim" -v B="$bold" -v N="$reset" '
@@ -476,13 +485,70 @@ Background process trees by RAM + swap, heaviest first. \"<- leftover?\" marks l
         return base
     }
 
-    # KB a process has in swap (ps cannot show it)
-    function swapped(pid,   f, line, tok, kb) {
-        f = "/proc/" pid "/status"
-        while ((getline line < f) > 0)
-            if (line ~ /^VmSwap:/) { split(line, tok, " "); kb = tok[2]; break }
+    # Set mem[] (RAM + swap) and swap[], in KB. PSS where we may read it, else RSS.
+    function weigh(pid, rss,   f, line, tok, pss, kb) {
+        f = "/proc/" pid "/smaps_rollup"
+        while ((getline line < f) > 0) {
+            split(line, tok, " ")
+            if (tok[1] == "Pss:") pss = tok[2]
+            else if (tok[1] == "SwapPss:") kb = tok[2]
+        }
         close(f)
-        return kb + 0
+        if (pss == "") {
+            f = "/proc/" pid "/status"
+            while ((getline line < f) > 0)
+                if (line ~ /^VmSwap:/) { split(line, tok, " "); kb = tok[2]; break }
+            close(f)
+        }
+        swap[pid] = kb + 0; mem[pid] = (pss == "" ? rss : pss) + kb
+    }
+
+    # The systemd unit a process lives in, from the last part of /proc/PID/cgroup
+    function unit_of(pid,   f, u) {
+        f = "/proc/" pid "/cgroup"; getline u < f; close(f)
+        sub(/.*\//, "", u)
+        return u
+    }
+
+    # The variables of env[] that say who launched a process
+    function read_env(pid,   f, line, eq, old_rs) {
+        delete env
+        f = "/proc/" pid "/environ"; old_rs = RS; RS = "\0"
+        while ((getline line < f) > 0)
+            if (line ~ /^(CLAUDE_PID|TMUX|TMUX_PANE|TERM)=/) { eq = index(line, "="); env[substr(line, 1, eq - 1)] = substr(line, eq + 1) }
+        close(f); RS = old_rs
+    }
+
+    # The live process that launched a detached tree: its claude, else the shell of its pane; "" if gone
+    function launcher(top,   c, srv) {
+        c = env["CLAUDE_PID"]
+        if (c != "" && (c in parent) && age[c] >= age[top]) return c   # younger: the pid was reused
+        split(env["TMUX"], srv, ",")
+        c = shell_of[env["TMUX_PANE"]]
+        return srv[2] == main_tmux && (c in parent) && age[c] >= age[top] ? c : ""
+    }
+
+    function agent(pid,   nm) {
+        nm = name(args[pid])
+        return nm ~ /^(claude|codex|agy|opencode|gemini)$/ || nm ~ /^@(openai\/codex|anthropic-ai\/claude)/
+    }
+
+    # Lines for the agents and big processes below pid; the ones in between are skipped
+    function branches(pid, depth,   i, c, d, k, n, list, j, tmp, nm) {
+        for (i = 1; i <= kids[pid]; i++) list[++n] = kid[pid, i]
+        for (i = 2; i <= n; i++)
+            for (j = i; j > 1 && total[list[j]] > total[list[j-1]]; j--) { tmp = list[j]; list[j] = list[j-1]; list[j-1] = tmp }
+        for (k = 1; k <= n; k++) {
+            c = list[k]; d = depth
+            if (total[c] >= min_kb && (mem[c] >= min_kb || agent(c) || (c in detached))) {
+                nm = name(args[c])
+                if (agent(c) && args[c] ~ / (-p|--print|exec)( |$)/) nm = nm (args[c] ~ / exec( |$)/ ? " exec" : " -p")
+                line[++lines] = sprintf("%s %7s %5.1fh %-8s %*s%s%s", size(total[c]), human(swap_total[c]), age[c] / 3600, c, \
+                    2 * depth, depth ? "└ " : "", substr(nm, 1, 40), (c in detached) ? Y " detached" N : "")
+                d++
+            }
+            branches(c, d)
+        }
     }
 
     # KB -> "742MB" or "2.7GB"
@@ -499,39 +565,63 @@ Background process trees by RAM + swap, heaviest first. \"<- leftover?\" marks l
 
     BEGIN { n = split(roots, r, ","); for (i = 1; i <= n; i++) is_root[r[i]] = 1 }
 
+    $1 == "@pane" { pid = $2; shell_of[$3] = pid; sub(/^([^ ]+ ){3}/, ""); pane[pid] = $0; next }
+
     {
         pid = $1
         parent[pid] = $2; owner[pid] = $3; tty[pid] = $4; age[pid] = $5
-        swap[pid] = swapped(pid); mem[pid] = $6 + swap[pid]
+        weigh(pid, $6)
         cmd = $0; sub(/^ *([^ ]+ +){6}/, "", cmd); args[pid] = cmd
     }
 
     END {
-        # Charge every process to the top of its tree.
+        # Hang detached trees back under whoever launched them.
         for (pid in parent) {
-            top = pid
-            while (!(parent[top] in is_root) && (parent[top] in parent)) top = parent[top]
-            if (!(parent[top] in is_root)) continue
-            total[top] += mem[pid]; swap_total[top] += swap[pid]
+            if (!(parent[pid] in is_root) || owner[pid] != me || (pid in is_root) || pid == main_tmux) continue
+            unit = unit_of(pid)
+            if (!match(unit, /-[0-9]+\.scope$/) || pid == substr(unit, RSTART + 1, RLENGTH - 7)) continue
+            read_env(pid)
+            # part of the desktop login (keyring, ssh-agent), not launched from a terminal
+            if (unit ~ /^session-/ && !("CLAUDE_PID" in env) && !("TMUX_PANE" in env) && !("TERM" in env)) login[pid] = 1
+            if ((up = launcher(pid)) != "") new_parent[pid] = up
+        }
+        # Only if that ends in a pane: other trees do not list what is inside them.
+        for (pid in new_parent) {
+            up = pid
+            for (hops = 0; hops < 100 && up != "" && !(up in pane); hops++) up = (up in new_parent) ? new_parent[up] : parent[up]
+            if (up in pane) detached[pid] = 1
+        }
+        for (pid in detached) parent[pid] = new_parent[pid]
+        # Each pane stands on its own instead of under the tmux server.
+        for (pid in pane) if (pid in parent) parent[pid] = 1
+
+        # Charge every process to the top of its tree, and to all it hangs from.
+        for (pid in parent) {
+            if (pid in is_root) continue
+            kid[parent[pid], ++kids[parent[pid]]] = pid
+            for (top = pid; ; top = parent[top]) {
+                total[top] += mem[pid]; swap_total[top] += swap[pid]
+                if ((parent[top] in is_root) || !(parent[top] in parent)) break
+            }
             if (mem[pid] > big_mem[top]) { big_mem[top] = mem[pid]; big[top] = pid }
         }
 
         for (top in total) {
-            if (owner[top] != me || tty[top] != "?") continue
-            if (age[top] < min_s || total[top] < min_kb) continue
+            if (!(parent[top] in is_root) || total[top] < min_kb) continue
+            if (!(top in pane) && (owner[top] != me || tty[top] != "?" || age[top] < min_s)) continue
 
-            # systemd unit, from the last part of /proc/PID/cgroup
-            unit = ""; f = "/proc/" top "/cgroup"
-            getline unit < f; close(f); sub(/.*\//, "", unit)
+            unit = unit_of(top)
 
             nm = name(args[top]); flag = ""; color = ""
-            if (unit ~ /\.service$/) {
+            if (top in pane) {
+                where = "[" pane[top] "]"; color = B
+            } else if (unit ~ /\.service$/) {
                 where = unit; sub(/\.service$/, "", where); color = G
             } else if (match(unit, /-[0-9]+\.scope$/)) {
                 where = "terminal"; color = Y
                 term_pid = substr(unit, RSTART + 1, RLENGTH - 7)
                 # the terminal itself and the default tmux server are meant to be there
-                if (top != term_pid && top != main_tmux) flag = R "  <- leftover?" N
+                if (top != term_pid && top != main_tmux && !(top in login) && !(top in new_parent)) flag = R "  <- leftover?" N
             } else {
                 where = unit
             }
@@ -543,14 +633,19 @@ Background process trees by RAM + swap, heaviest first. \"<- leftover?\" marks l
             sum += total[top]
             if (flag) leftover += total[top]
 
-            printf "%d\t%s %7s %5.1fh %-8s %-22s %s%-26s%s %s%s\n", total[top], size(total[top]), human(swap_total[top]),
+            key = sprintf("%d%06d", total[top], ++trees)   # keeps the lines of a tree together
+            printf "%s\t0\t%s %7s %5.1fh %-8s %-22s %s%-26s%s %s%s\n", key, size(total[top]), human(swap_total[top]),
                 age[top] / 3600, top, substr(nm, 1, 22), color, substr(where, 1, 26), N, biggest, flag
+            if (top in pane) {
+                lines = 0; branches(top, 1)
+                for (i = 1; i <= lines; i++) printf "%s\t%d\t%s\n", key, i, line[i]
+            }
         }
 
         # key -1 sorts these after every process line
-        printf "-1\t%s\n", D "--------" N
-        printf "-1\t%s %sshown%s   %s %sleftover?%s\n", size(sum), B, N, size(leftover), R, N
-    }' | sort -t$'\t' -k1,1rn | cut -f2-
+        printf "-1\t0\t%s\n", D "--------" N
+        printf "-1\t1\t%s %sshown%s   %s %sleftover?%s\n", size(sum), B, N, size(leftover), R, N
+    }' | sort -t$'\t' -k1,1rn -k2,2n | cut -f3-
 }
 
 # ------------------- Git -------------------
