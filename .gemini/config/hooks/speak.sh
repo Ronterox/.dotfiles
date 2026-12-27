@@ -97,5 +97,5 @@ key=()
 [[ $category != error && -n $step ]] && key=("--id=agy-$id-$step")
 
 exec speak --voice "$VOICE" \
-	"--category=$category" "--title=agy — $title$note" "${key[@]}" \
+	"--category=$category" --theme=agy "--title=agy — $title$note" "${key[@]}" \
 	<<<"${text:-agy finished.}"
