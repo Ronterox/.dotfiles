@@ -1502,6 +1502,9 @@ export PATH=$HOME/.opencode/bin:$PATH
 # Its helper and Chrome otherwise stay up until `agent-browser close`
 export AGENT_BROWSER_IDLE_TIMEOUT_MS=1800000   # 30 minutes
 
+# agy compacts a conversation once it reaches this many tokens.
+export AGY_CLI_AUTO_COMPACT_OVERRIDE=280K
+
 export DOINGO_PATH="$HOME/Documents/Projects/MarkdownProjects/ANX/doing"
 
 [ -f ~/.fzf.bash ] && source ~/.fzf.bash
