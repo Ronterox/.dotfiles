@@ -81,6 +81,17 @@ title=$(sqlite3 -readonly "$HOME/.gemini/antigravity-cli/conversation_summaries.
 	"SELECT title FROM conversation_summaries WHERE conversation_id = '${id//\'/}'" 2>/dev/null)
 [[ -z $title ]] && title=$(basename "$(field cwd)")
 
+# Add this pane to the tmux queue (prefix + O, session picker), like Claude's hook.
+if [[ -n ${TMUX:-} && -n ${TMUX_PANE:-} ]]; then
+	case $category in
+		error) event="agy stopped with an error" ;;
+		attention) event="agy needs attention" ;;
+		*) event="agy finished" ;;
+	esac
+	"$HOME/.claude/hooks/tmux-notifications.sh" enqueue "$id" "$event" \
+		"$(tr '\n' ' ' <<<"$text" | cut -c1-200)" >/dev/null 2>&1
+fi
+
 # Errors have no step of their own, so they are never treated as repeats.
 key=()
 [[ $category != error && -n $step ]] && key=("--id=agy-$id-$step")

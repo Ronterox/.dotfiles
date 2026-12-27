@@ -35,6 +35,11 @@ title=${row#saved:}
 [[ -z $title ]] && title=$(basename "$(field cwd)")
 
 text=$(field last-assistant-message)
+# Add this pane to the tmux queue (prefix + O, session picker), like Claude's hook.
+if [[ -n ${TMUX:-} && -n ${TMUX_PANE:-} ]]; then
+	"$HOME/.claude/hooks/tmux-notifications.sh" enqueue "$thread" "Codex finished" \
+		"$(tr '\n' ' ' <<<"$text" | cut -c1-200)" >/dev/null 2>&1
+fi
 # Detached, so quitting Codex doesn't cut the speech short.
 setsid -f speak --voice "$VOICE" --category=finished \
 	"--title=Codex — $title" "--id=codex-$(field turn-id)" \
