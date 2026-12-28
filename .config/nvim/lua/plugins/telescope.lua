@@ -16,15 +16,15 @@ return {
 		},
 		{
 			'<leader>ff',
-			'<Cmd>Telescope find_files<CR>',
+			'<Cmd>Telescope find_files hidden=true<CR>',
 			mode = { 'n' },
 			desc = "Find Files"
 		},
 		{
 			'<leader>fa',
-			'<Cmd>:Telescope find_files hidden=true<CR>',
+			'<Cmd>:Telescope find_files hidden=true no_ignore=true<CR>',
 			mode = { 'n' },
-			desc = "Find Files"
+			desc = "Find All Files"
 		},
 		{
 			'<leader>fg',
