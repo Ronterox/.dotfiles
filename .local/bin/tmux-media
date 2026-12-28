@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
 """Browse local media and Lens pages from tmux scrollback and live agent transcripts."""
 
+import contextlib
+import glob
 import hashlib
 import html
+import io
 import json
 import mmap
 import os
 import re
 import shlex
 import shutil
+import signal
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+from bisect import bisect_right
+from datetime import datetime
 from functools import lru_cache
 from urllib.parse import unquote
 
@@ -27,6 +34,11 @@ KINDS = {ext: kind for kind, formats in FORMATS.items() for ext in formats.split
 COLORS = {"Image": 117, "Video": 183, "Audio": 114, "Lens": 221}
 END = re.compile(r"\.(" + "|".join(KINDS) + r")(?![\w/-]|\.\w)", re.I)
 MEDIA_BYTES = re.compile(rb"\.(?:" + "|".join(KINDS).encode() + rb")\b", re.I)
+# Transcript rows with a media path, or with the start or end of a tool call or Codex turn.
+ROWS = re.compile(MEDIA_BYTES.pattern + rb'|"tool_use"|"(?:tool_use_id|call_id|task_started|task_complete|turn_aborted)"|<tool-use-id>', re.I)
+TASK_DONE = re.compile(rb"<tool-use-id>(\w+)</tool-use-id>")
+SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+READERS = {"Read", "Grep", "Glob", "read_file", "view_file", "view_image", "list_dir", "grep_search", "find_by_name"}
 START = re.compile(r"""(?:^|[\s(`'"\[<=:,|])(?=(?:file://|sandbox:)?(?:/|~/|\.\.?/))""")
 QUOTED = re.compile(r"""[`'"]([^`'"]+)$""")
 # Match the final token backwards so a long unbroken log line stays linear.
@@ -165,9 +177,28 @@ def panel():
 def sessions(panes):
     ap = panel()
     src = ap.Source(os.path.expanduser("~/.claude"), ["tmux"], ap.CODEX_DIR, ap.AGY_DIR)
+    seen = set()
     for t in src.tiles(capture=False):
-        if t.pane in panes and t.path and os.path.isfile(t.path):
-            yield t.pane, t.cli, t.path, t.cwd or panes[t.pane][2]
+        if t.pane not in panes:
+            continue
+        title = t.label or "" if t.kind == "main" else None
+        if not t.path or not os.path.isfile(t.path):
+            if title is not None:  # A new session has no transcript yet.
+                yield t.pane, t.cli, None, t.cwd or panes[t.pane][2], title
+            continue
+        transcripts = [t.path]
+        if t.cli == "claude" and title is not None:
+            # aipanel leaves out subagents that finished more than 10 minutes ago.
+            transcripts += glob.glob(glob.escape(t.path.removesuffix(".jsonl")) + "/subagents/**/*.jsonl", recursive=True)
+        elif t.cli == "codex" and title is not None:
+            # A resumed session continues in a new file.
+            days = os.path.join(glob.escape(os.path.dirname(t.path)), "../../..", "*/*/*")
+            thread = glob.escape(t.sid.removeprefix("x:"))
+            transcripts += map(os.path.normpath, glob.glob(f"{days}/rollout-*{thread}*.jsonl"))
+        for path in transcripts:
+            if (t.pane, path) not in seen and os.path.isfile(path):
+                seen.add((t.pane, path))
+                yield t.pane, t.cli, path, t.cwd or panes[t.pane][2], title if path == t.path else None
 
 
 def shell_paths(cmd, cwd):
@@ -267,14 +298,62 @@ def record_paths(cli, entry, cwd):
         yield from paths(text, cwd)
 
 
-def json_paths(file, cli, cwd, offset):
-    # Most bytes are embedded images. Locate rows containing extensions
-    # before copying or decoding them. Replay the last block on append.
+CACHE_VERSION = 4
+CACHE = os.path.join(os.getenv("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "tmux-media")
+BAD_ROW = ValueError, KeyError, TypeError, AttributeError, RecursionError
+SETTLED = 2 * 3600  # Files that show up later than this after a command need a new mention.
+QUESTIONS = {"AskUserQuestion", "ExitPlanMode"}  # These wait for the user, no tool is at work.
+
+
+def evidence():
+    # When a session first mentioned a file, when it first named it in a command
+    # or an answer of its own, and when its tools were running. Recent rows with
+    # names of its own are read again, as those files may not exist yet.
+    return {"seen": {}, "named": {}, "busy": [], "open": {}, "recent": []}
+
+
+def note(ev, path, when, named):
+    for key in ("seen", "named") if named else ("seen",):
+        ev[key][path] = min(when, ev[key].get(path, when))
+
+
+def tool_events(cli, entry):
+    """IDs of the tool calls that start and end in this row, and whether the agent itself is naming files."""
+    if cli == "claude":
+        body = entry["message"]["content"] if entry.get("type") in ("assistant", "user") else []
+        blocks = [b for b in body if isinstance(b, dict)] if isinstance(body, list) else []
+        calls = [b for b in blocks if b.get("type") == "tool_use"]
+        return ([b["id"] for b in calls if b.get("name") not in QUESTIONS], [b["tool_use_id"] for b in blocks if b.get("type") == "tool_result"],
+                entry.get("type") == "assistant" and not any(b.get("name") in READERS for b in calls))
+    body = entry.get("payload") or {}
+    typ, call = body.get("type") or "", body.get("call_id")
+    # Codex leaves commands running between its calls. Count the whole turn.
+    if typ == "task_started":
+        return [body["turn_id"]], [], False
+    if typ in ("task_complete", "turn_aborted"):
+        return [], [body["turn_id"]], False
+    if typ.endswith("_call"):
+        return [call] if call else [], [], body.get("name") not in READERS
+    return [], [call] if call and typ.endswith("_output") else [], body.get("role") == "assistant"
+
+
+def read_json(file, cli, cwd, offset, ev):
+    # Most bytes are embedded images. Locate the useful rows before copying
+    # or decoding them. Replay the last block on append.
     if not os.fstat(file.fileno()).st_size:
         return
     with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
         pos = data.rfind(b"\n", 0, max(0, offset - 65536)) + 1
-        while match := MEDIA_BYTES.search(data, pos):
+        recent, ev["recent"] = ev["recent"], []
+        for start, when in recent:
+            if start < pos and when > time.time() - SETTLED:
+                try:
+                    for path, _ in record_paths(cli, json.loads(data[start:data.find(b"\n", start)]), cwd):
+                        note(ev, path, when, True)
+                except BAD_ROW:
+                    continue
+                ev["recent"].append([start, when])
+        while match := ROWS.search(data, pos):
             start = data.rfind(b"\n", 0, match.start()) + 1
             end = data.find(b"\n", match.end())
             if end < 0:
@@ -282,13 +361,32 @@ def json_paths(file, cli, cwd, offset):
             pos = end + 1
             if cli == "claude" and b'"type":"api-request-blob"' in data[start:min(end, start + 256)]:
                 continue
+            raw = data[start:end]
             try:
-                yield from record_paths(cli, json.loads(data[start:end]), cwd)
-            except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                entry = json.loads(raw)
+                when = datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00")).timestamp()
+                starts, ends, named = tool_events(cli, entry)
+                for call in starts:
+                    ev["open"][call] = when
+                for call in ends:
+                    if call in ev["open"]:
+                        ev["busy"].append([ev["open"][call], when])
+                        result = entry.get("toolUseResult")
+                        if not (isinstance(result, dict) and result.get("backgroundTaskId")):
+                            del ev["open"][call]
+                for call in TASK_DONE.findall(raw):
+                    if began := ev["open"].pop(call.decode(), None):
+                        ev["busy"].append([began, when])
+                if MEDIA_BYTES.search(raw):
+                    if named and end < len(data) and when > time.time() - SETTLED:
+                        ev["recent"].append([start, when])
+                    for path, _ in record_paths(cli, entry, cwd):
+                        note(ev, path, when, named)
+            except BAD_ROW:
                 continue
 
 
-def agy_paths(path, cwd):
+def read_agy(path, cwd, ev):
     ap = panel()
     rows = ap.ro_query_or_none(path, "select idx,step_type,status,step_payload from steps "
                               "where step_type in (14,15,132) order by idx")
@@ -296,133 +394,376 @@ def agy_paths(path, cwd):
         raise OSError("agy database unavailable")
     for row in rows:
         blob = row["step_payload"]
-        if not isinstance(blob, bytes) or not MEDIA_BYTES.search(blob):
+        if not isinstance(blob, bytes):
             continue
+        began = ap.pb_int(blob, 5, 1, 1) or 0  # metadata.created_at and .completed_at
+        ended = ap.pb_int(blob, 5, 8, 1)
         if row["step_type"] == 132:
+            if began and ended:
+                ev["busy"].append([began, ended])
+            elif began:
+                ev["open"][str(row["idx"])] = began
+            if not MEDIA_BYTES.search(blob):
+                continue
             call = ap.pb_get(blob, *ap.AGY_FIELDS["call"])
             args = ap._agy_inp(call[-1] if call else b"", blob)
             base = os.path.join(cwd, ap._str(args.get("Cwd")) or cwd)
-            yield from shell_paths(ap._str(args.get("CommandLine")), base)
+            named = ap.pb_str(blob, *ap.AGY_FIELDS["call"], 2) not in READERS
+            for name, _ in shell_paths(ap._str(args.get("CommandLine")), base):
+                note(ev, name, began, named)
             for text in strings(args):
-                yield from paths(text, base)
-            yield from paths(ap.pb_str(blob, *ap.AGY_FIELDS["result"]), base)
-        else:
+                for name, _ in paths(text, base):
+                    note(ev, name, began, named)
+            for name, _ in paths(ap.pb_str(blob, *ap.AGY_FIELDS["result"]), base):
+                note(ev, name, ended or time.time(), False)
+        elif MEDIA_BYTES.search(blob):
             for _, text in ap.parse_agy([(row["idx"], row["step_type"], row["status"], blob)]):
-                yield from paths(text, cwd)
+                for name, _ in paths(text, cwd):
+                    note(ev, name, began, row["step_type"] == 15)
+
+
+def merged(spans):
+    result = []
+    for began, ended in sorted(spans):
+        if result and began <= result[-1][1]:
+            result[-1][1] = max(ended, result[-1][1])
+        else:
+            result.append([began, ended])
+    return result
+
+
+def file_times(names):
+    """{path: (modified in ns, created, [created, modified, moved])} of the readable files."""
+    found = {p: m for p in names if (m := readable(p)) is not None}
+    born, names = {}, list(found)
+    for i in range(0, len(names), 500):  # Python has no statx.
+        out = subprocess.run(["stat", "-c", "%W %n", "--", *names[i:i + 500]],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="surrogateescape")
+        for line in out.stdout.splitlines():
+            when, _, name = line.partition(" ")
+            born[name] = int(when) if when.isdigit() else 0
+    times = {}
+    for path, modified in found.items():
+        try:
+            moved = os.stat(path).st_ctime
+        except OSError:
+            continue
+        created = born.get(path) or modified / 1e9
+        times[path] = modified, created, [created, modified / 1e9, moved]
+    return times
+
+
+def save(name, data):
+    with contextlib.suppress(OSError):
+        os.makedirs(CACHE, mode=0o700, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", dir=CACHE, delete=False) as f:
+            json.dump(data, f)
+        os.replace(f.name, name)
+
+
+def tail_hash(path, size):
+    """Tells a transcript that grew from one that was written again."""
+    with open(path, "rb") as f:
+        f.seek(max(0, size - 4096))
+        return hashlib.sha256(f.read(min(size, 4096))).hexdigest()
 
 
 def transcript_files(cli, path, cwd):
-    # Keep only paths, never transcript text or commands. Validate every hit
-    # again, even if the transcript did not change since the previous visit.
-    root = os.getenv("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
-    cache = os.path.join(root, "tmux-media")
+    ev = evidence()
+    read_cached(cli, path, cwd, ev)
+    # A call without an end is still running, or was interrupted.
+    ev["busy"] = merged([*ev["busy"], *([t, min(t + 3600, time.time())] for t in ev["open"].values())])
+    return ev, file_times(ev["seen"])
+
+
+def read_cached(cli, path, cwd, ev):
+    # Keep only paths and times, never transcript text or commands. Validate every
+    # hit again, even if the transcript did not change since the previous visit.
     key = hashlib.sha256(os.fsencode(repr((cli, path, cwd)))).hexdigest()
-    index = os.path.join(cache, key + ".json")
+    index = os.path.join(CACHE, key + ".json")
     st = os.stat(path)
     sig = [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
+    changed = st.st_mtime
     if cli == "agy":
-        sig.extend(panel().db_sig(path)[1] or ())
-    found, offset = set(), 0
+        with contextlib.suppress(OSError):  # New steps go to the write-ahead log first.
+            log = os.stat(path + "-wal")
+            sig += [log.st_size, log.st_mtime_ns]
+            changed = max(changed, log.st_mtime)
+    old, offset = None, 0
     try:
         with open(index) as f:
-            old, names = json.load(f)
-        if old == sig or (cli != "agy" and old[:2] == sig[:2] and old[2] < sig[2]):
-            found.update(p for p in names if isinstance(p, str) and os.path.isabs(p) and END.search(p))
+            version, old, tail, saved = json.load(f)
+        if version != CACHE_VERSION:
+            old = None
+        elif old == sig and changed < time.time() - SETTLED:
+            return ev.update(saved)
+        elif cli != "agy" and (old == sig or old[:2] == sig[:2] and old[2] < sig[2]
+                               and tail == tail_hash(path, old[2])):
+            ev.update(saved)
             offset = old[2]
     except (OSError, ValueError, TypeError, IndexError):
         old = None
+    # A long-running tool may have created its output without appending
+    # another record. Check the newest commands even on a cache hit.
     if cli == "agy":
-        if old != sig:
-            found.update(p for p, _ in agy_paths(path, cwd))
+        read_agy(path, cwd, ev)
     else:
-        # A long-running tool may have created its output without appending
-        # another record. Check the newest commands even on a cache hit.
         with open(path, "rb") as f:
-            found.update(p for p, _ in json_paths(f, cli, cwd, offset))
+            read_json(f, cli, cwd, offset, ev)
+    ev["busy"] = merged(ev["busy"])
     if old != sig:
-        try:
-            os.makedirs(cache, mode=0o700, exist_ok=True)
-            with tempfile.NamedTemporaryFile("w", dir=cache, delete=False) as f:
-                json.dump([sig, sorted(found)], f)
-            os.replace(f.name, index)
-        except OSError:
-            pass
-    return {p: m for p in found if (m := readable(p)) is not None}
+        save(index, [CACHE_VERSION, sig, tail_hash(path, sig[2]), ev])
+
+
+def planned(path, ev, times):
+    """Did this session name the file before it existed?"""
+    return ev["named"].get(path, float("inf")) <= times[path][1] + 2
+
+
+def made(path, ev, times):
+    """Did this session plan the file, or have tools running when it was created, changed or moved?"""
+    if planned(path, ev, times):
+        return True
+    for stamp in times[path][2]:
+        # Creation times have no fractions, and a result is logged a moment later.
+        i = bisect_right(ev["busy"], [stamp + 2, float("inf")])
+        if i and stamp - 2 <= ev["busy"][i - 1][1]:
+            return True
+    return False
 
 
 def transcript_sources(panes):
     try:
-        return sorted(sessions(panes), key=lambda s: -os.path.getsize(s[2]))
+        return sorted(sessions(panes), key=lambda s: -os.path.getsize(s[2]) if s[2] else 0)
     except (ImportError, OSError):
         return []  # The picker also works on machines without aipanel.
 
 
-def batches(panes):
+def batches(panes, agents, homes):
     from concurrent.futures import ProcessPoolExecutor, as_completed
 
     with ProcessPoolExecutor(max_workers=7) as pool:
-        # tmux serializes captures. Read recent lines while locating transcripts
-        # so a pane with a long history can't hold up the first results.
         sources = pool.submit(transcript_sources, panes)
-        jobs = {pool.submit(pane_files, pane, "0", cwd, "-200"): label
-                for pane, (_, label, cwd) in panes.items()}
+        jobs = {pool.submit(pane_files, pane, alt, cwd): (pane, False) for pane, (alt, _, cwd, _) in panes.items()}
+        for pane, cli, path, cwd, title in sources.result():
+            if title is not None:
+                agents[pane] = cli, title, cwd
+            if path and title is not None:
+                for session in SESSION_ID.findall(os.path.basename(path)):
+                    homes.setdefault(session, set()).add(pane)
+            if path:
+                jobs[pool.submit(transcript_files, cli, path, cwd)] = pane, True
         for job in as_completed(jobs):
-            yield jobs[job], job
-        jobs = {}
-        scans = [(pane, pane_files, (pane, alt, cwd)) for pane, (alt, _, cwd) in panes.items()]
-        scans[1:1] = [(pane, transcript_files, (cli, path, cwd))
-                      for pane, cli, path, cwd in sources.result()]
-        for pane, scan, args in scans:
-            jobs[pool.submit(scan, *args)] = panes[pane][1]
-        for job in as_completed(jobs):
-            yield jobs[job], job
+            yield *jobs[job], job
+
+
+def owners(found, times, homes):
+    """{path: panes of the session it belongs to}, without the files that no session made."""
+    seen, makers = {}, {}
+    for pane, ev in found.items():
+        for path, first in ev["seen"].items():
+            seen.setdefault(path, {})[pane] = first
+            if made(path, ev, times):
+                makers.setdefault(path, set()).add(pane)
+
+    def folders(path):
+        while path != (path := os.path.dirname(path)):
+            yield path
+
+    def earliest(panes):
+        first = min(panes.values())
+        return {pane for pane, when in panes.items() if when == first}
+
+    # Sessions work at the same time, so one can list a file just as another
+    # writes it. The first to know a file made it if it named it in advance.
+    # Otherwise go by who else made files in that folder, then by who knew the
+    # file first. If that is not one of its makers, the timing was a coincidence.
+    known = {(folder, pane) for path, panes in makers.items() if panes == earliest(seen[path])
+             for pane in panes for folder in folders(path)}
+    result = {}
+    for path, panes in seen.items():
+        # Agents keep attached and generated files in a folder named after the session.
+        if home := set().union(*(homes.get(session, ()) for session in SESSION_ID.findall(path))):
+            result[path] = home
+        elif first := {pane for pane in earliest(panes) if planned(path, found[pane], times)}:
+            result[path] = first
+        elif path in makers:
+            for folder in folders(path) if len(panes) > 1 else ():
+                if local := {pane: first for pane, first in panes.items() if (folder, pane) in known}:
+                    panes = local
+                    break
+            if maker := earliest(panes) & makers[path]:
+                result[path] = maker
+    return result
+
+
+def shared(path, found, screens, panes, agents):
+    """All sessions of the project that a file without a known maker belongs to."""
+    projects = {}
+    for pane in panes:
+        projects.setdefault(project(agents[pane][2] if pane in agents else panes[pane][2]), set()).add(pane)
+    known = {pane: ev["seen"][path] for pane, ev in found.items() if path in ev["seen"]}
+    folder, roots, closed = path, [], False
+    while not roots and folder != (folder := os.path.dirname(folder)):
+        repository = os.path.exists(os.path.join(folder, ".git"))
+        # A shell in / or in a folder of projects doesn't make that a project.
+        if folder in projects and (repository or not closed and folder not in ("/", os.path.expanduser("~"))):
+            roots = [folder]
+        closed = closed or repository
+    if not roots and not closed:
+        # For files in /tmp and the like, take the project that knew it first.
+        first = min(known.values(), default=None)
+        near = {pane for pane, when in known.items() if when == first} or {
+            pane for pane, screen in screens.items() if path in screen}
+        roots = [root for root, group in projects.items() if group & near]
+    result = {pane for pane, screen in screens.items() if pane not in agents and path in screen}
+    for root in roots:
+        result |= projects[root] & agents.keys() or projects[root]
+    return result
 
 
 def scan():
-    fmt = "#{pane_id}\t#{alternate_on}\t#S:#I.#P\t#{pane_current_path}"
+    fmt = "#{pane_id}\t#{alternate_on}\t#S:#I.#P\t#W\t#{pane_current_path}"
     raw = subprocess.check_output(["tmux", "list-panes", "-a", "-F", fmt], text=True)
-    panes = {p: (alt, label, cwd) for p, alt, label, cwd in
-             (line.split("\t", 3) for line in raw.splitlines())}
-    files = {}
-    for label, job in batches(panes):
+    panes = {p: (alt, label, cwd, window) for p, alt, label, window, cwd in
+             (line.split("\t", 4) for line in raw.splitlines())}
+    agents, homes = {}, {}
+    times, screens, found = {}, {}, {}  # Files on screen, and evidence from transcripts, per pane.
+    for pane, transcript, job in batches(panes, agents, homes):
         try:
             batch = job.result()
         except (OSError, ValueError):
             continue  # Pane or transcript disappeared during the scan.
-        for path in sorted(batch, key=batch.get, reverse=True):
-            if path in files:
-                files[path][1].add(label)
-            else:
-                files[path] = batch[path], {label}
-                print(row(path, *files[path]))
-        sys.stdout.flush()
+        if not transcript:
+            screens.setdefault(pane, {}).update(batch)
+            continue
+        new, batch = batch
+        times.update(batch)
+        ev = found.setdefault(pane, evidence())
+        for key in ("seen", "named"):
+            for path, when in new[key].items():
+                if path in batch:
+                    ev[key][path] = min(when, ev[key].get(path, when))
+        ev["busy"] = merged([*ev["busy"], *new["busy"]])
 
-    # Keep the arrival order too, so the final label refresh can leave an
-    # active search or selection in place.
-    directory = os.environ["MEDIA_DIR"]
-    rows = {path: row(path, *info) for path, info in files.items()}
-    orders = {
-        "stream": rows,
-        "path": sorted(rows, key=str.casefold),
-        "newest": sorted(rows, key=lambda p: (-files[p][0], p)),
+    modified = {p: m for screen in screens.values() for p, m in screen.items()}
+    modified.update((p, t[0]) for p, t in times.items())
+    files, seen, made_by = {}, {}, owners(found, times, homes)
+    for path in modified:
+        files[path] = modified[path], made_by.get(path) or shared(path, found, screens, panes, agents)
+        seen[path] = {pane for pane in panes if path in screens.get(pane, ()) or pane in found and path in found[pane]["seen"]}
+
+    rows = {path: row(path, *info, seen[path], panes) for path, info in files.items()}
+    files = {path: (when, sorted(ids)) for path, (when, ids) in files.items()}
+    if server := os.getenv("MEDIA_SERVER"):
+        save(last_scan(server), [CACHE_VERSION, server, files, rows, panes, agents])
+    publish(files, rows, panes, agents)
+
+
+def last_scan(server):
+    return os.path.join(CACHE, f"last-{server.split(',')[0]}.json")
+
+
+def publish_last(server):
+    """Start with the result of the last scan, if there is one for this tmux server."""
+    try:
+        with open(last_scan(server)) as f:
+            version, owner, files, rows, panes, agents = json.load(f)
+    except (OSError, ValueError):
+        return False
+    files = {path: info for path, info in files.items() if os.path.exists(path)}
+    if version != CACHE_VERSION or owner != server or not files:
+        return False
+    publish(files, rows, panes, agents)
+    return True
+
+
+def publish(files, rows, panes, agents):
+    menu = list(project_rows(files, panes, agents))
+    lists = {
+        "path": [rows[p] for p in sorted(files, key=str.casefold)],
+        "newest": [rows[p] for p in sorted(files, key=lambda p: (-files[p][0], p))],
+        "projects": menu,
+        "default": [json.dumps(default_filter(menu, os.getenv("MEDIA_PANE"), panes, agents))],
     }
-    for name, order in orders.items():
-        with open(os.path.join(directory, name), "w") as out:
-            for path in order:
-                print(rows[path], file=out)
-    os.rename(directory, directory + ".ready")
+    for name, lines in lists.items():
+        name = os.path.join(os.environ["MEDIA_DIR"], name)
+        with open(name + ".new", "w") as f:
+            f.writelines(line + "\n" for line in lines)
+        os.replace(f.name, name)
 
 
 def kind(path):
     return KINDS[path.rsplit(".", 1)[1].lower()]
 
 
-def row(path, modified, panes):
+def project(cwd):
+    # Agents often work in a subdirectory or a Claude worktree of the repository.
+    root = cwd = cwd.split("/.claude/worktrees/")[0]
+    while len(root) > 1 and not os.path.exists(os.path.join(root, ".git")):
+        root = os.path.dirname(root)
+    return root if len(root) > 1 else cwd
+
+
+def project_rows(files, panes, agents):
+    # Same columns as the file rows. The @ tells a filter from an absolute path,
+    # and the slash after its name a project from a session.
+    def line(text, name, where, media, ids):
+        count = f"{len(media)} file{'s' * (len(media) != 1)}"
+        return f"{text}  \033[2m{count}{where and '  ' + where}\033[m\t@{name}\t\t{' '.join(ids)}"
+
+    projects, here = {}, None
+    for pane, (_, label, cwd, window) in panes.items():
+        cli, title, cwd = agents.get(pane, ("shell", window, cwd))
+        if pane == os.getenv("MEDIA_PANE"):
+            here = project(cwd)
+        if media := {p for p, (_, ids) in files.items() if pane in ids}:
+            title = " ".join("".join(c if c.isprintable() else " " for c in STYLE.sub("", title)).split())
+            projects.setdefault(project(cwd), {})[pane] = cli, title or label, label, media
+
+    def newest(media):
+        return max(files[p][0] for p in media)
+
+    def order(item):
+        # Start with the project the popup was opened from.
+        return item[0] != here, -max(newest(s[3]) for s in item[1].values())
+
+    yield line("\033[1mAll projects\033[m", "", "", files, [])
+    for root, group in sorted(projects.items(), key=order):
+        name = os.path.basename(root) or root
+        yield line(f"\033[1;38;5;117m{name}\033[m", name + "/", "", set().union(*(s[3] for s in group.values())), group)
+        for pane, (cli, title, label, media) in sorted(group.items(), key=lambda s: -newest(s[1][3])):
+            yield line(f"  \033[2m{cli:6}\033[m  {title}", title, label, media, [pane])
+
+
+def default_filter(menu, here, panes, agents):
+    # The session in this pane. If it has no files yet, the rest of its project.
+    if here not in agents:
+        return None
+    filters = [line.split("\t")[1::2] for line in menu]
+    session = [f for f in filters if f[1] == here][-1:]  # A project with one pane has the same IDs.
+    if session:
+        return session[0]
+    # The first project is the one of this pane, unless that has no files.
+    roots = {project(agents[p][2] if p in agents else panes[p][2])
+             for f in filters[1:2] for p in [here, *f[1].split()]}
+    return filters[1] if len(roots) == 1 else None
+
+
+def selected(order, ids):
+    # Rows of files seen in any of these panes, or in all panes without IDs.
+    ids = set(ids.split())
+    with open(os.path.join(os.environ["MEDIA_DIR"], order)) as f:
+        return [line for line in f if not ids or ids & set(line.rstrip("\n").rsplit("\t", 1)[1].split())]
+
+
+def row(path, modified, ids, seen, panes):
     media = kind(path)
     date = time.strftime("%m-%d %H:%M", time.localtime(modified / 1e9))
     name = lens_info(path)[1] if media == "Lens" else ""
     return (f"\033[38;5;{COLORS[media]}m{media:5}\033[m  \033[2m{date}\033[m  "
-            f"{name or os.path.basename(path)}\t{path}\t{', '.join(sorted(panes))}")
+            f"{name or os.path.basename(path)}\t{path}\t"
+            f"{'' if ids else 'seen in '}{', '.join(sorted(panes[i][1] for i in ids or seen))}\t{' '.join(ids)}")
 
 
 def duration(path):
@@ -481,7 +822,20 @@ def render(path, cols, lines, seconds):
                     *(source or ["-"])], input=image, check=True, stderr=subprocess.DEVNULL, timeout=6)
 
 
-def preview(path, panes):
+def preview_filter(ids):
+    rows = selected("newest", ids)
+    counts = {}
+    for line in rows:
+        media = kind(line.split("\t")[1])
+        counts[media] = counts.get(media, 0) + 1
+    print("  ·  ".join(f"\033[38;5;{COLORS[m]}m{m} {counts[m]}\033[m" for m in COLORS if m in counts) + "\n")
+    for line in rows[:int(os.environ["FZF_PREVIEW_LINES"])]:
+        print(line.split("\t")[0])
+
+
+def preview(path, panes, ids):
+    if path.startswith("@"):
+        return preview_filter(ids)
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
     cols = max(1, int(os.environ["FZF_PREVIEW_COLUMNS"]) - 1)
     lines = int(os.environ["FZF_PREVIEW_LINES"])
@@ -514,60 +868,259 @@ def preview(path, panes):
             print("Preview unavailable")
 
 
-def pick():
+FILES_HEADER = "Enter open · ^O open & stay · Tab projects · ^S sort"
+MENU_HEADER = "Enter show files · Tab/Esc back"
+START_HEADER = "Enter show files · Tab all files · Esc close"
+MATCHING = ["--ansi", "--tiebreak=index", "--delimiter=\t"]
+ALL_COLUMNS = "1..3"  # The fourth one holds pane IDs.
+
+
+def press(key, target="", ids=""):
+    # Print the fzf actions for a key, or for the end of the scan.
+    directory = os.environ["MEDIA_DIR"]
+    try:
+        with open(directory + ".state") as f:
+            state = json.load(f)
+    except FileNotFoundError:
+        state = {"menu": False, "columns": ALL_COLUMNS, "name": "", "ids": "", "query": "", "pos": "1",
+                 "start": False, "wanted": False, "loaded": False, "status": " · updating…" if os.getenv("MEDIA_LAST") else ""}
+    actions, prompt, order = [], "", ""
+
+    def by(columns):
+        return "path" if columns == "2" else "newest"
+
+    if key == "failed":
+        state["status"] = " · update failed"
+        with open(directory + ".state", "w") as f:
+            json.dump(state, f)
+        return print("change-prompt:" + prompt_for(state, by(os.environ["FZF_WITH_NTH"])))
+    if key == "refreshed":
+        state["status"] = ""
+        if "jump" not in state:
+            return refresh(state, [target, ids])
+        with open(directory + ".state", "w") as f:  # Do it after the list that is loading now.
+            return json.dump(dict(state, late=True), f)
+    if ("jump" in state or state["wanted"]) and key not in ("loaded", "esc"):
+        return  # The list is about to be replaced, so the row under the cursor is a stale one.
+    if key == "enter" and not state["menu"]:
+        return print("accept" if target else "")
+    if key == "esc" and (state["start"] or not state["menu"]):
+        return print("abort")
+    empty = False
+    if key == "loaded" and not state["loaded"]:
+        state["loaded"] = True
+        empty = not os.path.getsize(os.path.join(directory, "newest"))
+        with open(os.path.join(directory, "default")) as f:
+            default = json.load(f)
+        if default:
+            state.update(name=default[0][1:], ids=default[1])
+        else:
+            state["start"] = True
+
+    if empty:
+        state["wanted"] = False
+        prompt = "No readable media found · Esc to close › "
+    elif key == "loaded" and "jump" in state:
+        jump = state.pop("jump")  # Text typed while the menu was loading searches it.
+        if keep := state.pop("keep", None):
+            jump = position(keep) or jump
+        elif state["menu"] and os.environ["FZF_QUERY"]:
+            jump = 1
+        actions.append(f"pos({jump})")
+        if state.pop("late", False):
+            actions.append(REFRESHED)
+    elif not state["loaded"]:
+        if key == "tab":  # Reloading now would stop the scan. Open the menu after it.
+            state.update(wanted=True, query=os.environ["FZF_QUERY"], pos="1")
+            actions.append("clear-query")
+            prompt = "Projects · scanning… › "
+        elif key == "ctrl-s":
+            actions.append(f"change-with-nth({flip(os.environ['FZF_WITH_NTH'])})")
+    elif not state["menu"] and (key == "tab" or state["wanted"] or state["start"]):
+        if key == "tab":
+            state.update(query=os.environ["FZF_QUERY"], pos=os.environ["FZF_POS"])
+            actions.append("clear-query")
+        state.update(menu=True, wanted=False, columns=os.environ["FZF_WITH_NTH"])
+        # Start at the current filter, or else at the first project.
+        filters = [line.rstrip("\n").split("\t")[1::2] for line in selected("projects", "")]
+        current = ["@" + state["name"], state["ids"]]
+        state["jump"] = filters.index(current) + 1 if current in filters[1:] else min(2, len(filters))
+        actions += ["rebind(load,change)", "change-with-nth(1)"]
+        if state["start"]:  # Text typed during the scan was meant for this menu.
+            state.update(query="", pos="1")
+        actions.append(f"change-header({START_HEADER if state['start'] else MENU_HEADER})")
+        prompt, order = "Projects › ", "projects"
+    elif state["menu"]:
+        state["jump"], order = state["pos"], by(state["columns"])
+        if key == "enter" and target.startswith("@"):
+            state.update(name=target[1:], ids=ids, jump=1)
+        elif key not in ("tab", "esc"):
+            return
+        state["menu"] = state["start"] = False
+        actions += ["rebind(load)", "unbind(change)", f"change-with-nth({state['columns']})", f"change-header({FILES_HEADER})",
+                    'transform-query(cat "$MEDIA_DIR.query")']
+        with open(directory + ".query", "w") as f:
+            f.write(state["query"])
+    elif key == "ctrl-s":
+        columns = flip(os.environ["FZF_WITH_NTH"])
+        actions.append(f"change-with-nth({columns})")
+        order = by(columns)
+    elif key == "loaded":
+        order = by(os.environ["FZF_WITH_NTH"])
+
+    if order:
+        put_list(selected(order, "" if state["menu"] else state["ids"]))
+        actions.append(RELOAD)
+        prompt = prompt_for(state, order)
+    if prompt:
+        actions.append("change-prompt:" + prompt)  # Last, so a title can contain anything.
+    with open(directory + ".state", "w") as f:
+        json.dump(state, f)
+    print("+".join(actions))
+
+
+SCRIPT = shlex.quote(os.path.abspath(__file__))
+RELOAD = 'reload-sync(cat "$MEDIA_DIR.list")'
+REFRESHED = f"transform({SCRIPT} --press refreshed {{2}} {{4}})"
+
+
+def put_list(rows):
+    name = os.environ["MEDIA_DIR"] + ".list"
+    with open(name + ".new", "w") as f:
+        f.writelines(rows)
+    os.replace(f.name, name)
+
+
+def prompt_for(state, order):
+    name = state["name"].removesuffix("/") or "Media"
+    name = name if len(name) <= 28 else name[:27] + "…"
+    text = "Projects" if state["menu"] else f"{name} · {'path' if order == 'path' else 'newest first'}"
+    return f"{text}{state['status']} › "
+
+
+def position(row):
+    """Where fzf shows this row in the new list, with the current search."""
+    with open(os.environ["MEDIA_DIR"] + ".list") as f:
+        found = subprocess.run(["fzf", *MATCHING, f"--with-nth={os.environ['FZF_WITH_NTH']}",
+                                "--filter=" + os.environ["FZF_QUERY"]], stdin=f, stdout=subprocess.PIPE, text=True)
+    lines = [line.split("\t")[1::2] for line in found.stdout.splitlines()]
+    # Its sessions can have changed, or the title of the session.
+    same = [i for i, line in enumerate(lines, 1) if line == row] or [
+        i for i, line in enumerate(lines, 1) if line[0] == row[0]] or [
+        i for i, line in enumerate(lines, 1) if row[0].startswith("@") and line[1] == row[1]]
+    return same[-1] if same else 0
+
+
+def refresh(state, current):
+    """Show the new scan in the current view, without moving the cursor to another row."""
+    directory, pos, query = os.environ["MEDIA_DIR"], int(os.environ["FZF_POS"] or 1), os.environ["FZF_QUERY"]
+    filters = [line.rstrip("\n").split("\t")[1::2] for line in selected("projects", "")]
+    with open(os.path.join(directory, "default")) as f:
+        default = json.load(f)
+    actions = []
+    if state["start"] and default and not query and pos <= 2:
+        # The session in this pane is new since the last scan.
+        state.update(menu=False, start=False, name=default[0][1:], ids=default[1])
+        actions += ["unbind(change)", f"change-with-nth({state['columns']})", f"change-header({FILES_HEADER})"]
+        pos = 1
+    elif state["ids"]:
+        # The project can have other sessions now, and the session another title.
+        name, ids = "@" + state["name"], set(state["ids"].split())
+        if state["name"].endswith("/"):
+            same = [f for f in filters if f == [name, state["ids"]]] or [
+                f for f in filters if f[0] == name and ids & set(f[1].split())]
+        else:
+            same = [f for f in filters if f[1] == state["ids"] and not f[0].endswith("/")]
+        if same:
+            state.update(name=same[0][0][1:], ids=same[0][1])
+    columns = state["columns"] if actions else os.environ["FZF_WITH_NTH"]
+    order = "projects" if state["menu"] else "path" if columns == "2" else "newest"
+    rows = selected(order, "" if state["menu"] else state["ids"])
+    with open(directory + ".list") as f:
+        changed = f.readlines() != rows
+    if changed:
+        # Stay on the same file, except at the top, where a new one is welcome.
+        state.update(jump=pos, keep=current if pos > 1 else None)
+        put_list(rows)
+        actions += ["rebind(load)", RELOAD]
+    with open(directory + ".state", "w") as f:
+        json.dump(state, f)
+    print("+".join([*actions, "change-prompt:" + prompt_for(state, order)]))
+
+
+def send(actions):
+    # Not with bg-transform, as fzf 0.70 never finishes a reload that comes from it.
+    data = actions.encode()
+    with socket.socket(socket.AF_UNIX) as fzf:
+        fzf.connect(os.environ["MEDIA_DIR"] + ".sock")
+        fzf.sendall(b"POST / HTTP/1.1\r\nContent-Length: %d\r\n\r\n%b" % (len(data), data))
+        fzf.recv(1024)
+
+
+def flip(columns):
+    return ALL_COLUMNS if columns == "2" else "2"
+
+
+def stop(*_):
+    # Closing the popup from outside sends both signals. The second one must
+    # not interrupt the cleanup.
+    for name in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(name, signal.SIG_IGN)
+    sys.exit(1)
+
+
+def pick(pane=""):
     # A popup has no pixel dimensions of its own. Use the attached client's
     # terminal and cell size instead of the server's inherited Kitty variables.
-    fmt = "#{client_termname},#{window_cell_width},#{window_cell_height}"
+    fmt = "#{client_termname},#{window_cell_width},#{window_cell_height},#{pane_id},#{b:socket_path},#{pid},#{start_time}"
     client = subprocess.check_output(["tmux", "display-message", "-p", fmt], text=True)
-    term, w, h = client.strip().split(",")
+    term, w, h, current, server = client.strip().split(",", 4)
     os.environ["MEDIA_TERM"] = term
     os.environ["MEDIA_CELL"] = f"{int(w or 0) or 10},{int(h or 0) or 20}"
+    os.environ["MEDIA_PANE"] = pane or current
+    os.environ["MEDIA_SERVER"] = server
     if term == "xterm-kitty":
         os.environ.pop("NO_COLOR", None)  # Foreground colors encode Kitty image IDs.
-    script = shlex.quote(os.path.abspath(__file__))
-    # Let fzf own the scan so accepting or cancelling also stops its workers.
-    # Ctrl-S can switch fields mid-scan. Once loaded, also switch sort order.
-    refresh = """[ -d "$MEDIA_DIR.ready" ] || exit 0
-        if [ ! -s "$MEDIA_DIR.ready/newest" ]; then
-            echo 'change-prompt(No readable media found · Esc to close › )'
-        elif [ "$FZF_KEY" != ctrl-s ] && { [ "$FZF_POS" -gt 1 ] || [ -n "$FZF_QUERY" ]; }; then
-            echo 'change-prompt(Media · arrival order › )+reload-sync(cat "$MEDIA_DIR.ready/stream")'
-        elif [ "$FZF_WITH_NTH" = 2 ]; then
-            echo 'change-prompt(Media · path › )+reload-sync(cat "$MEDIA_DIR.ready/path")'
-        else
-            echo 'change-prompt(Media · newest first › )+reload-sync(cat "$MEDIA_DIR.ready/newest")'
-        fi"""
+    for name in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(name, stop)
     with tempfile.TemporaryDirectory(prefix="tmux-media-") as tmp:
         directory = os.path.join(tmp, "rows")
         os.mkdir(directory)
-        result = subprocess.run([
-            "fzf", "--ansi", "--cycle", "--no-sort", "--layout=reverse", "--delimiter=\t",
-            "--prompt=Media · scanning… › ", "--info=inline-right", "--with-nth=1..",
-            "--expect=ctrl-y", "--accept-nth=2",
-            "--header=Enter open · ^O open & stay · ^Y copy · ^S sort",
-            "--preview", f"{script} --preview {{2}} {{3}}",
-            "--preview-window=right,55%,wrap,border-left,<48(down,60%,wrap,border-top)",
-            "--bind", f"ctrl-o:execute-silent({script} --open {{2}})",
-            "--bind", f"start:reload:{script} --scan",
-            "--bind", "load:unbind(load)+transform:" + refresh,
-            "--bind", "ctrl-s:change-with-nth(2|1..)+transform:" + refresh,
-        ], env=dict(os.environ, MEDIA_DIR=directory), stdout=subprocess.PIPE, text=True)
-    if result.returncode:
-        return
-    key, *selection = result.stdout.splitlines()
-    if not selection:
-        return
-    path = selection[0]
-    if key == "ctrl-y":
-        subprocess.run(["tmux", "load-buffer", "-w", "-"], input=path.encode())
-        if shutil.which("xclip") and os.getenv("DISPLAY"):
-            subprocess.run(["xclip", "-selection", "clipboard"], input=path.encode(),
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    else:
+        os.environ["MEDIA_DIR"] = directory
+        start, update = f"unbind(change)+reload:{SCRIPT} --scan", None
+        if publish_last(server):
+            # Open with the last result, then scan while the user looks at it.
+            os.environ.update(MEDIA_LAST="1", FZF_POS="1", FZF_QUERY="", FZF_WITH_NTH=ALL_COLUMNS)
+            with contextlib.redirect_stdout(io.StringIO()) as actions:
+                press("loaded")
+            start = f"unbind(change,load)+{actions.getvalue().strip()}"
+            update = subprocess.Popen([os.path.abspath(__file__), "--refresh"], start_new_session=True,
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Accepting or cancelling also stops the scan and its workers.
+        try:
+            result = subprocess.run([
+                "fzf", f"--listen={directory}.sock", *MATCHING, "--cycle", "--layout=reverse",
+                "--prompt=Media · scanning… › ", "--info=inline-right", f"--with-nth={ALL_COLUMNS}",
+                "--accept-nth=2", f"--header={FILES_HEADER}",
+                "--preview", f"{SCRIPT} --preview {{2}} {{3}} {{4}}",
+                "--preview-window=right,55%,wrap,border-left,<48(down,60%,wrap,border-top)",
+                "--bind", f"ctrl-o:execute-silent({SCRIPT} --open {{2}})",
+                "--bind", "change:first",  # Only in the menu, which starts below its first row.
+                "--bind", f"start:{start}",
+                "--bind", f"load:unbind(load)+transform:{SCRIPT} --press loaded",
+                *(arg for key in ("tab", "esc", "ctrl-s", "enter")
+                  for arg in ("--bind", f"{key}:transform:{SCRIPT} --press {key} {{2}} {{4}}")),
+            ], stdout=subprocess.PIPE, text=True)
+        finally:
+            if update and update.poll() is None:
+                os.killpg(update.pid, signal.SIGTERM)
+    if result.returncode == 0 and (path := result.stdout.rstrip("\n")):
         open_file(path)
 
 
 def open_file(path):
+    if path.startswith("@"):
+        return  # Ctrl-O on a project.
     command = ["lens", "open"] if kind(path) == "Lens" else ["xdg-open"]
     subprocess.Popen([*command, path], start_new_session=True, stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -580,8 +1133,17 @@ def main():
         open_file(sys.argv[2])
     elif sys.argv[1:2] == ["--scan"]:
         scan()
+    elif sys.argv[1:2] == ["--refresh"]:
+        try:
+            scan()
+        except Exception:
+            send(f"transform({SCRIPT} --press failed)")
+            raise
+        send(REFRESHED)
+    elif sys.argv[1:2] == ["--press"]:
+        press(*sys.argv[2:])
     else:
-        pick()
+        pick(*sys.argv[1:2])
 
 
 if __name__ == "__main__":
