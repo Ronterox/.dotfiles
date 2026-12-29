@@ -1,0 +1,710 @@
+#!/usr/bin/env python3
+"""vgrid - a video as a grid of frames, in kitty (also inside tmux).
+
+  vgrid VIDEO                 frames spread evenly over the whole video, as many as fit
+  vgrid VIDEO -r 3 -c 4       3 rows, 4 columns
+  vgrid VIDEO -e 10f          every 10 frames (a bare 10 is the same)
+  vgrid VIDEO -e 2.5s         every 2.5 seconds (also 1m)
+  vgrid VIDEO -e 5%           every 5% of the video
+  vgrid VIDEO -o sheet.png    save it as one picture instead
+  vgrid VIDEO -i              look around in it with keys
+
+With -e it is as long as it takes, unless -r says how many rows.
+
+Keys with -i
+  arrows hjkl    move                    Enter   zoom in on the frame, then step frame by frame
+  space b        next, previous page     Esc     back out of the zoom
+  g G            first, last frame       e       type a new step: 10f, 2s, 5%, or nothing to spread
+  c C  r R       one column / row more, one less
+  Ctrl-L         draw again              q       quit
+"""
+import argparse, base64, collections, concurrent.futures, contextlib, fcntl, json, math, os, random, re, select
+import shutil, signal, struct, subprocess, sys, tempfile, termios, threading, time, tty
+from bisect import bisect_right
+
+COLS = 4                  # columns, if neither they nor the rows are given
+LIMIT = 500               # frames printed or saved at most: ffmpeg holds a whole sheet in memory
+SHEET = 480               # width of a frame in a saved sheet, in pixels
+WORKERS = min(6, os.cpu_count() or 1)
+AGAIN = .5, 2             # tmux loses a picture now and then, so each is sent again after this long (s)
+UNREADABLE = "can't be read"
+PLACEHOLDER = "\U0010EEEE"
+# kitty's marks for the row and column of a placeholder cell: its rowcolumn-diacritics.txt
+MARKS = [chr(int(x, 16)) for x in """
+305 30D 30E 310 312 33D 33E 33F 346 34A 34B 34C 350 351 352 357 35B 363 364 365 366 367 368 369 36A 36B 36C 36D 36E
+36F 483 484 485 486 487 592 593 594 595 597 598 599 59C 59D 59E 59F 5A0 5A1 5A8 5A9 5AB 5AC 5AF 5C4 610 611 612 613
+614 615 616 617 657 658 659 65A 65B 65D 65E 6D6 6D7 6D8 6D9 6DA 6DB 6DC 6DF 6E0 6E1 6E2 6E4 6E7 6E8 6EB 6EC 730 732
+733 735 736 73A 73D 73F 740 741 743 745 747 749 74A 7EB 7EC 7ED 7EE 7EF 7F0 7F1 7F3 816 817 818 819 81B 81C 81D 81E
+81F 820 821 822 823 825 826 827 829 82A 82B 82C 82D 951 953 954 F82 F83 F86 F87 135D 135E 135F 17DD 193A 1A17 1A75
+1A76 1A77 1A78 1A79 1A7A 1A7B 1A7C 1B6B 1B6D 1B6E 1B6F 1B70 1B71 1B72 1B73 1CD0 1CD1 1CD2 1CDA 1CDB 1CE0 1DC0 1DC1
+1DC3 1DC4 1DC5 1DC6 1DC7 1DC8 1DC9 1DCB 1DCC 1DD1 1DD2 1DD3 1DD4 1DD5 1DD6 1DD7 1DD8 1DD9 1DDA 1DDB 1DDC 1DDD 1DDE
+1DDF 1DE0 1DE1 1DE2 1DE3 1DE4 1DE5 1DE6 1DFE 20D0 20D1 20D4 20D5 20D6 20D7 20DB 20DC 20E1 20E7 20E9 20F0 2CEF 2CF0
+2CF1 2DE0 2DE1 2DE2 2DE3 2DE4 2DE5 2DE6 2DE7 2DE8 2DE9 2DEA 2DEB 2DEC 2DED 2DEE 2DEF 2DF0 2DF1 2DF2 2DF3 2DF4 2DF5
+2DF6 2DF7 2DF8 2DF9 2DFA 2DFB 2DFC 2DFD 2DFE 2DFF A66F A67C A67D A6F0 A6F1 A8E0 A8E1 A8E2 A8E3 A8E4 A8E5 A8E6 A8E7
+A8E8 A8E9 A8EA A8EB A8EC A8ED A8EE A8EF A8F0 A8F1 AAB0 AAB2 AAB3 AAB7 AAB8 AABE AABF AAC1 FE20 FE21 FE22 FE23 FE24
+FE25 FE26 10A0F 10A38 1D185 1D186 1D187 1D188 1D189 1D1AA 1D1AB 1D1AC 1D1AD 1D242 1D243 1D244""".split()]
+KEYS = {"\x1b[A": "k", "\x1b[B": "j", "\x1b[C": "l", "\x1b[D": "h", "\x1b[5~": "b", "\x1b[6~": " ", "\x1b[H": "g",
+        "\x1b[F": "G", "\x1b[1~": "g", "\x1b[4~": "G", "\n": "\r", "\x03": "q"}
+
+
+class Bad(Exception):
+    """Said to the user as it is."""
+
+
+def step(text):
+    """'10f', '2.5s', '1m', '5%' -> (10, 'f'), (2.5, 's'), (60, 's'), (5, '%'); '' -> None: spread evenly."""
+    if not text.strip():
+        return None
+    m = re.fullmatch(r"\s*(\d+\.?\d*|\.\d+)\s*([fsm%]?)\s*", text.lower())
+    n, unit = (float(m[1]), m[2] or "f") if m else (0, "")
+    if n <= 0 or unit == "f" and n != int(n):
+        raise Bad(f"{text!r} is no step: try 10f, 2.5s, 1m or 5%")
+    return (n * 60, "s") if unit == "m" else (int(n) if unit == "f" else n, unit)
+
+
+def clock(t):
+    ms = round(t * 1000)
+    s = f"{ms // 60000 % 60:02}:{ms // 1000 % 60:02}.{ms % 1000:03}"
+    return f"{ms // 3600000}:{s}" if ms >= 3600000 else s
+
+
+class Video:
+    """Which frames there are and when, read from the packets: exact also when the frame rate varies."""
+
+    def __init__(self, path):
+        if not os.path.isfile(path):
+            raise Bad(f"{path}: no such file")
+        for exe in "ffmpeg", "ffprobe":
+            if not shutil.which(exe):
+                raise Bad(f"needs {exe}")
+        self.path = path
+        self.running, self.lock, self.stopped = set(), threading.Lock(), False      # the ffmpegs
+        self.url = "file:" + os.path.abspath(path)      # a name may begin with - or look like a protocol
+        p = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_streams", "-show_format",
+                            "-show_entries", "packet=pts_time,dts_time,flags", "-of", "json", self.url],
+                           capture_output=True, text=True, errors="replace")
+        try:
+            said = json.loads(p.stdout)
+            stream = said["streams"][0]
+        except (ValueError, KeyError, IndexError):
+            raise Bad(f"{path}: no video in it") from None
+        self.begin, seen = float(said["format"].get("start_time", 0)), {}
+        packets = said.get("packets", ())
+        coded = any("pts_time" not in packet for packet in packets)     # avi, mpg: when to decode, not when to show
+        begin = min((float(q["dts_time"]) for q in packets if "dts_time" in q), default=0) if coded else self.begin
+        for packet in packets:
+            t = packet.get("dts_time" if coded else "pts_time")
+            if t is not None and "D" not in packet.get("flags", ""):     # D: decoded, but not shown
+                seen[float(t) - begin] = "K" in packet.get("flags", "")
+        if not seen:
+            raise Bad(f"{path}: its frames have no times")
+        self.times = sorted(seen)
+        self.keys = [n for n, t in enumerate(self.times) if seen[t]]
+        w, h = stream.get("width") or 16, stream.get("height") or 9
+        a, _, b = stream.get("sample_aspect_ratio", "1:1").partition(":")
+        if a.isdigit() and b.isdigit() and int(a) and int(b):
+            w = w * int(a) / int(b)
+        turned = [d["rotation"] for d in stream.get("side_data_list", ()) if "rotation" in d] \
+            or [stream.get("tags", {}).get("rotate", 0)]
+        self.aspect = h / w if round(float(turned[0])) % 180 else w / h
+        n = len(self.times)
+        usual = (self.times[-1] - self.times[0]) / (n - 1) if n > 1 else .04
+        self.long = self.times[-1] + usual              # the last frame is shown as long as the others
+        # What to add for ffmpeg's own time of a frame: it is shown as much later as the decoder holds frames back.
+        self.late = begin + (stream.get("has_b_frames", 0) * usual if coded else 0)
+
+    def stop(self):
+        """Ends the ffmpegs and starts no more."""
+        with self.lock:
+            self.stopped = True
+            for p in self.running:
+                p.terminate()
+
+    def at(self, t):
+        """The frame that is shown at t."""
+        return max(0, bisect_right(self.times, t + 1e-6) - 1)
+
+    def frames(self, every, count, anchor=0):
+        """The numbers of the frames to show: every so often, one of them the anchor (percentages begin at 0). Without
+        a step count of them, from the middles of equal parts, as a video often begins and ends black."""
+        if not every:
+            count = min(count, len(self.times))
+            return sorted({self.at(self.long * (n + .5) / count) for n in range(count)})
+        size, unit = every
+        if unit == "f":
+            return list(range(anchor % size, len(self.times), size))
+        size = size * self.long / 100 if unit == "%" else size
+        first = self.times[anchor] % size if unit == "s" else 0
+        if size - first < 1e-6:                         # 6 % .1 is .0999...
+            first = 0
+        out, n = [], 0
+        while (t := first + n * size) < self.long - 1e-6:
+            f = self.at(t)
+            if not out or f != out[-1]:
+                out.append(f)
+                n += 1
+            else:                                       # steps shorter than a frame: on to the next one
+                if f + 1 >= len(self.times):
+                    break
+                n = max(n + 1, math.floor((self.times[f + 1] - first) / size))
+        return out
+
+    def runs(self, frames):
+        """The frames in groups that one ffmpeg takes in one go: no keyframe between them it could start from."""
+        out = []
+        for f in sorted(frames):
+            if out and bisect_right(self.keys, f) == bisect_right(self.keys, out[-1][-1]):
+                out[-1].append(f)
+            else:
+                out.append([f])
+        return out
+
+    def extract(self, frames, w, h, folder):
+        """{frame: its png of at most w x h pixels}, from one run of ffmpeg. The frames are picked by their times: in
+        some formats ffmpeg lands too late when it seeks, then it is sent further back."""
+        def middle(n):                                  # between frame n - 1 and n, so that rounding doesn't matter
+            if 0 < n < len(self.times):
+                return (self.times[n - 1] + self.times[n]) / 2 + self.late
+            return self.late + (self.long + 1 if n else -1)
+
+        pick = "+".join(f"between(t,{middle(f):.6f},{middle(f + 1):.6f})" for f in frames)
+        begin = middle(frames[0]) - self.begin
+        for back in 0, 10, begin:
+            seek = ["-ss", f"{begin - back:.6f}"] if begin > back else []
+            stem = tempfile.mkdtemp(dir=folder)
+            args = [
+                "ffmpeg", "-nostdin", "-v", "error", "-threads", "2", *seek, "-copyts", "-i", self.url, "-map", "0:v:0",
+                "-vf", f"trim=end={middle(frames[-1] + 1):.6f},select='{pick}',scale='max(1,iw*sar)':ih,setsar=1,"
+                       f"scale='min(iw,{w})':'min(ih,{h})':force_original_aspect_ratio=decrease,format=rgb24",
+                "-frames:v", str(len(frames)), "-vsync", "0", "-compression_level", "1", stem + "/%d.png"]
+            with self.lock:
+                if self.stopped:
+                    return {}
+                p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     env={**os.environ, "OPENBLAS_NUM_THREADS": "1"})
+                self.running.add(p)
+            p.wait()
+            with self.lock:
+                self.running.discard(p)
+            if len(os.listdir(stem)) == len(frames):
+                return {f: f"{stem}/{n}.png" for n, f in enumerate(frames, 1)}
+            if not seek:
+                break
+        if len(frames) == 1:
+            return {}
+        out = {}                                        # some can't be read: which ones?
+        for f in frames:
+            out.update(self.extract([f], w, h, folder))
+        return out
+
+
+def save(video, frames, cols, out):
+    with tempfile.TemporaryDirectory(prefix="vgrid-") as folder, \
+            concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
+        got = {}
+        try:
+            for part in pool.map(lambda run: video.extract(run, SHEET, SHEET, folder), video.runs(frames)):
+                got.update(part)
+        except BaseException:                           # Ctrl-C
+            video.stop()
+            raise
+        if not got:
+            raise Bad(f"{video.path}: ffmpeg can't read its frames")
+        os.mkdir(folder + "/all")
+        for n, f in enumerate(sorted(got)):
+            os.rename(got[f], f"{folder}/all/{n}.png")
+        cols = min(cols, len(got))
+        p = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", folder + "/all/%d.png", "-vf",
+                            f"tile={cols}x{math.ceil(len(got) / cols)}:padding=4", "-frames:v", "1",
+                            "-update", "1", "file:" + os.path.abspath(out)], capture_output=True, text=True, errors="replace")
+        if p.returncode:
+            raise Bad(p.stderr.strip() or "ffmpeg failed")
+    lost = len(frames) - len(got)
+    print(f"{out}: {len(got)} frames" + (f", {lost} could not be read" if lost else ""))
+
+
+def shows_pictures():
+    if not os.environ.get("TMUX"):
+        return os.environ.get("TERM") == "xterm-kitty"
+    try:
+        said = subprocess.run(["tmux", "display-message", "-p", "#{client_termname} #{allow-passthrough}"],
+                              capture_output=True, text=True, timeout=2).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return len(said) == 2 and "kitty" in said[0] and said[1] in ("on", "all")
+
+
+def measure():
+    """The terminal's columns and lines, and the pixels of a cell."""
+    lines, columns, x, y = struct.unpack("4H", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))
+    columns, lines = columns or 80, lines or 24
+    return (columns, lines, x // columns, y // lines) if x and y else (columns, lines, 10, 20)
+
+
+def fitting(rows, cols, W, H, cw, ch, aspect):
+    """(rows, columns): those not asked for are as many as fit on W x H cells."""
+    if not rows:
+        cols = cols or COLS
+        rows = int(H / (W // cols * cw / aspect / ch + 1)) if cols <= W else 1
+    elif not cols:
+        cols = int(W / (max(1, H // rows - 1) * ch * aspect / cw))
+    return max(1, rows), max(1, min(cols, W // 4))
+
+
+def graphics(said):
+    said = f"\x1b_G{said}\x1b\\"
+    return "\x1bPtmux;" + said.replace("\x1b", "\x1b\x1b") + "\x1b\\" if os.environ.get("TMUX") else said
+
+
+def transmit(i, name, c, r, how="f"):
+    """Sends a png that covers c x r cells. how: t = the terminal deletes the file when it has read it."""
+    name = base64.b64encode(os.fsencode(name)).decode()
+    return graphics(f"a=T,q=2,U=1,i={i},f=100,t={how},c={c},r={r};{name}")
+
+
+def cells(i, v, c):
+    """Row v of picture i, as text."""
+    return f"\x1b[38;2;{i >> 16};{i >> 8 & 255};{i & 255}m" + "".join(
+        PLACEHOLDER + "".join(MARKS[m] for m in (v, u) if m < len(MARKS)) for u in range(c)) + "\x1b[0m"
+
+
+def label(video, f, c, look=2):
+    text = f" {clock(video.times[f])}  #{f} "
+    text = (text if len(text) <= c else clock(video.times[f]))[:c]
+    pad = (c - len(text)) // 2
+    return f"{'':{pad}}\x1b[{look}m{text}\x1b[0m{'':{c - pad - len(text)}}"
+
+
+def show(video, every, rows, cols):
+    """Prints the grid, row by row as it gets ready."""
+    W, H, cw, ch = measure()
+    high, cols = fitting(rows, cols, W, H - 2, cw, ch, video.aspect)     # the prompt stays on the screen too
+    frames = chosen(video, every, rows, high, cols)
+    wide = W // cols
+    c = max(1, wide - (cols > 1))
+    r = max(1, min(math.ceil(c * cw / video.aspect / ch - .2), H - 3))
+    left, gap = " " * ((W - wide * cols) // 2), " " * (wide - c)
+    i = random.randrange(0x100000, 0xE00000)            # not where another program's pictures are
+    # kitty only deletes files with this in their path
+    with tempfile.TemporaryDirectory(prefix="vgrid-tty-graphics-protocol-", dir="/tmp") as folder, \
+            concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
+        try:
+            runs = video.runs(frames)
+            jobs = {f: job for run in runs
+                    for job in [pool.submit(video.extract, run, c * cw, r * ch, folder)] for f in run}
+            for n in range(0, len(frames), cols):
+                row = frames[n:n + cols]
+                sent = {i + k: jobs[f].result().get(f) for k, f in enumerate(row)}
+                deliver({k: name for k, name in sent.items() if name}, c, r)
+                for v in range(r):
+                    print(left + gap.join(cells(k, v, c) if name else f"{UNREADABLE[:c] if v == r // 2 else '':^{c}}"
+                                          for k, name in sent.items()))
+                print(left + gap.join(label(video, f, c) for f in row), flush=True)
+                i += cols
+        except BaseException:                           # Ctrl-C
+            video.stop()
+            pool.shutdown(cancel_futures=True)
+            raise
+
+
+def hidden():
+    """True if tmux shows another window now."""
+    pane = os.environ.get("TMUX_PANE")
+    return bool(pane) and subprocess.run(
+        ["tmux", "display-message", "-p", "-t", pane, "#{&&:#{window_active},#{session_attached}}"],
+        capture_output=True, text=True).stdout.strip() == "0"
+
+
+def deliver(files, c, r):
+    """Sends {id: png} until the terminal has read them all: tmux drops some, and all while nobody sees the window."""
+    end, again = time.monotonic() + 10, 0
+    while files:
+        now = time.monotonic()
+        if now > end:
+            if not hidden():
+                raise Bad("the terminal doesn't take the pictures")
+            end = now + 10
+        if now >= again:
+            sys.stdout.write("".join(transmit(i, name, c, r, "t") for i, name in files.items()))
+            sys.stdout.flush()
+            again = now + .4
+        time.sleep(.005)
+        files = {i: name for i, name in files.items() if os.path.exists(name)}
+
+
+def chosen(video, every, rows, high, cols):
+    """The frames to print or save. high: rows if neither they nor a step are given."""
+    frames = video.frames(every, (rows or high) * cols)
+    if rows:
+        frames = frames[:rows * cols]
+    if len(frames) > LIMIT:
+        raise Bad(f"{len(frames)} frames are too many at once (at most {LIMIT}): "
+                  "take a larger step, say how many rows with -r, or look around with -i")
+    return frames
+
+
+Shown = collections.namedtuple("Shown", "id c r")       # a picture in the terminal, and the cells it covers
+View = collections.namedtuple("View", "every anchor items cur top rows cols")
+
+
+class Viewer:
+    def __init__(self, video, every, rows, cols, folder):
+        self.video, self.folder = video, folder
+        self.every, self.rows, self.cols = every, rows, cols
+        self.anchor = 0                                 # a frame that the steps go through
+        self.items, self.cur, self.top = [], 0, 0       # frame numbers; positions in them: selected, first on screen
+        self.back = None                                # the View to return to from the zoom
+        self.files = collections.OrderedDict()          # (frame, w, h) -> its png, "" if it can't be read
+        self.jobs = {}                                  # (frames, w, h) -> future
+        self.shown, self.next = {}, random.randrange(0x100000, 0xE00000)
+        self.todo = []                                  # (when, key) to send again
+        self.layout, self.screen = None, {}             # what is on the screen: (line, column) -> text
+        self.typed = self.note = None
+        self.wake, self.waker = os.pipe()
+        for fd in self.wake, self.waker:
+            os.set_blocking(fd, False)
+        self.pool = concurrent.futures.ThreadPoolExecutor(WORKERS)
+        self.measure()
+        self.fill()
+
+    # ---- size and what is shown
+
+    def measure(self):
+        self.W, lines, self.cw, self.ch = measure()
+        self.H = lines - 1                              # the last line is the status
+
+    def grid(self):
+        rows, cols = fitting(self.rows, self.cols, self.W, self.H, self.cw, self.ch, self.video.aspect)
+        return max(1, min(rows, self.H // 2)), cols
+
+    def fill(self, anchor=None):
+        """Which frames, after another step or grid. anchor: this one stays selected and, if possible, on top."""
+        rows, cols = self.grid()
+        now = anchor if anchor is not None else self.items[self.cur] if self.items else 0
+        if anchor is not None:
+            self.anchor = anchor
+        self.items = self.video.frames(self.every, rows * cols, self.anchor)
+        self.cur = max(0, bisect_right(self.items, now) - 1)
+        if anchor is not None:
+            self.top = self.cur
+        self.top = max(0, min(self.top, len(self.items) - rows * cols))
+        self.settle()
+
+    def settle(self):
+        """Keeps the selected frame on screen, in whole rows from the top one."""
+        rows, cols = self.grid()
+        self.cur = max(0, min(self.cur, len(self.items) - 1))
+        if self.cur < self.top:
+            self.top -= math.ceil((self.top - self.cur) / cols) * cols
+        elif self.cur >= self.top + rows * cols:
+            self.top += ((self.cur - self.top) // cols - rows + 1) * cols
+        self.top = max(0, self.top)
+
+    def page(self, n):
+        rows, cols = self.grid()
+        top = self.top + n * rows * cols
+        if n > 0 and top >= len(self.items):
+            self.cur = len(self.items) - 1
+        else:
+            self.top, self.cur = max(0, top), max(0, self.cur + n * rows * cols)
+        self.settle()
+
+    def zoom(self):
+        if self.back:
+            return
+        self.back = View(self.every, self.anchor, self.items, self.cur, self.top, self.rows, self.cols)
+        frame = self.items[self.cur]
+        self.every, self.rows, self.cols = (1, "f"), 1, 1
+        self.fill(frame)
+
+    def unzoom(self):
+        if self.back:
+            frame = self.items[self.cur]
+            self.every, self.anchor, self.items, self.cur, self.top, self.rows, self.cols = self.back
+            self.back = None
+            self.fill()                                 # the window may have another size now
+            if frame != self.items[self.cur]:
+                self.cur = max(0, bisect_right(self.items, frame) - 1)
+            self.settle()
+
+    # ---- frames from ffmpeg
+
+    def box(self):
+        """The cells of one picture (without its label), and their pixels."""
+        rows, cols = self.grid()
+        c, r = max(1, self.W // cols - (cols > 1)), max(1, self.H // rows - 1)
+        return c, r, c * self.cw, r * self.ch
+
+    def fetch(self):
+        """Starts what is missing: this page, then the next and the previous one."""
+        rows, cols = self.grid()
+        _, _, w, h = self.box()
+        n = rows * cols
+        ahead = max(n, 8) if n == 1 else n              # frame by frame one goes on quickly
+        pages = [self.items[self.top:self.top + n], self.items[self.top + n:self.top + n + ahead],
+                 self.items[max(0, self.top - ahead):self.top]]
+        want = {f for p in pages for f in p}
+        for key, job in list(self.jobs.items()):
+            if (key[1:] != (w, h) or want.isdisjoint(key[0])) and job.cancel():
+                del self.jobs[key]
+        busy = {f for frames, *size in self.jobs if size == [w, h] for f in frames}
+        for page in pages:
+            for run in self.video.runs(f for f in page if (f, w, h) not in self.files and f not in busy):
+                key = tuple(run), w, h
+                self.jobs[key] = job = self.pool.submit(self.video.extract, run, w, h, self.folder)
+                job.add_done_callback(lambda _: self.poke())
+
+    def poke(self, *_):
+        with contextlib.suppress(OSError):              # full: it will wake up anyway
+            os.write(self.waker, b"x")
+
+    def collect(self):
+        for key, job in list(self.jobs.items()):
+            if job.done():
+                del self.jobs[key]
+                frames, w, h = key
+                got = {} if job.cancelled() or job.exception() else job.result()
+                for f in frames:
+                    self.files[f, w, h] = got.get(f, "")
+        size, (rows, cols) = self.box()[2:], self.grid()
+        n = max(200, rows * cols)
+        keep = {(f, *size) for f in self.items[max(0, self.top - n):self.top + 2 * n]}
+        while len(self.files) > 600:                    # the oldest ones go, never one that fetch wants
+            old = next((k for k in self.files if k not in keep), None)
+            if old is None:
+                break
+            if name := self.files.pop(old):
+                with contextlib.suppress(OSError):
+                    os.remove(name)
+
+    # ---- the terminal
+
+    def forget(self, keys):
+        """Deletes pictures from the terminal."""
+        said = "".join(graphics(f"a=d,d=I,q=2,i={self.shown.pop(k).id}") for k in keys)
+        self.todo = [t for t in self.todo if t[1] in self.shown]
+        return said
+
+    def send(self, key):
+        look = self.shown[key]
+        return transmit(look.id, self.files[key], look.c, look.r)
+
+    def resend(self):
+        """One per call: tmux loses more of them when they come all at once."""
+        now = time.monotonic()
+        due = min(self.todo, default=None)
+        if not due or due[0] > now:
+            return ""
+        self.todo.remove(due)
+        return self.send(due[1])
+
+    def draw(self):
+        """What has changed on the screen. First the pictures: tmux drops them while it is busy with much text."""
+        rows, cols = self.grid()
+        c, r, w, h = self.box()
+        page = self.items[self.top:self.top + rows * cols]
+        keys = {(f, w, h) for f in page}
+        out = [self.forget([k for k in self.shown if k not in keys])]
+        now = time.monotonic()
+        for f in page:
+            key = f, w, h
+            if self.files.get(key) and key not in self.shown:
+                self.next += 1
+                self.shown[key] = Shown(self.next, c, r)
+                self.todo += [(now + t, key) for t in AGAIN]
+                out.append(self.send(key))
+        wide = self.W // cols
+        left = (self.W - wide * cols) // 2 + 1
+        new = {}
+        for n in range(rows * cols):
+            y, x = n // cols * (r + 1) + 1, left + n % cols * wide
+            f = page[n] if n < len(page) else None
+            look = self.shown.get((f, w, h))
+            for v in range(r):
+                if look:
+                    new[y + v, x] = cells(look.id, v, c)
+                else:
+                    text = "" if f is None or v != r // 2 else UNREADABLE if self.files.get((f, w, h)) == "" else "…"
+                    new[y + v, x] = f"\x1b[2m{text[:c]:^{c}}\x1b[0m"
+            here = self.top + n == self.cur and rows * cols > 1
+            new[y + r, x] = " " * c if f is None else label(self.video, f, c, 7 if here else 2)
+        new[self.H + 1, 1] = self.status()[:self.W - 1] + "\x1b[K"
+        if self.layout != (self.W, self.H, rows, cols):
+            self.layout, self.screen = (self.W, self.H, rows, cols), {}
+            out.append("\x1b[2J")
+        out += [f"\x1b[{y};{x}H{text}" for (y, x), text in new.items() if self.screen.get((y, x)) != text]
+        self.screen = new
+        return "".join(out)
+
+    def status(self):
+        if self.typed is not None:
+            return f"every (10f, 2s, 5%, nothing = spread evenly): {self.typed}█"
+        if self.note:
+            return self.note
+        rows, cols = self.grid()
+        every = "spread evenly" if not self.every else "every {:g}{}".format(*self.every)
+        end = min(self.top + rows * cols, len(self.items))
+        some = f"{self.top + 1}-{end}" if end > self.top + 1 else f"{end}"
+        some += f" of {len(self.items)}"
+        keys = "Esc back" if self.back else "Enter zoom  e step  c/C r/R grid"
+        return f"{rows}x{cols}  {every}  {some}  |  {keys}  space/b page  q quit  |  {os.path.basename(self.video.path)}"
+
+    # ---- keys
+
+    def key(self, k):
+        """False to quit."""
+        self.note = None
+        if self.typed is not None:
+            if k == "\r":
+                text, self.typed = self.typed, None
+                try:
+                    every = step(text)
+                except Bad as e:
+                    self.note = str(e)
+                    return True
+                frame = self.items[self.cur]
+                if self.back:                           # a new step ends the zoom, at this frame
+                    self.rows, self.cols, self.back = self.back.rows, self.back.cols, None
+                self.every = every
+                self.fill(frame if every else None)
+            elif k in ("\x1b", "q", "\x03"):
+                self.typed = None
+            elif k in ("\x7f", "\b"):
+                self.typed = self.typed[:-1]
+            elif k.isprintable() and len(k) == 1:
+                self.typed += k
+            return True
+        rows, cols = self.grid()
+        if k == "q":
+            return False
+        if k in "hljk" and len(k) == 1:
+            by = {"h": -1, "l": 1, "k": -cols, "j": cols}[k]
+            if 0 <= self.cur + by < len(self.items):
+                self.cur += by
+            elif k == "j" and self.cur // cols < (len(self.items) - 1) // cols:
+                self.cur = len(self.items) - 1
+            self.settle()
+        elif k in (" ", "b"):
+            self.page(1 if k == " " else -1)
+        elif k in ("g", "G"):
+            self.cur = 0 if k == "g" else len(self.items) - 1
+            self.settle()
+        elif k in ("c", "C", "r", "R") and not self.back:
+            by = 1 if k.islower() else -1
+            if k in "cC":
+                self.cols = max(1, cols + by)
+            else:
+                self.rows, self.cols = max(1, rows + by), cols
+            self.fill()
+        elif k == "\r":
+            self.zoom()
+        elif k == "\x1b":
+            self.unzoom()
+        elif k == "e":
+            self.typed = ""
+        elif k in ("\x0c", "\x1b[I"):                   # also when the window is looked at again
+            self.todo = [(0, key) for key in self.shown]
+            self.layout = None
+        return True
+
+    def run(self):
+        before = termios.tcgetattr(0)
+        signal.signal(signal.SIGWINCH, self.poke)
+        try:
+            tty.setraw(0)
+            self.write("\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[2J")
+            self.loop()
+        finally:
+            self.video.stop()
+            self.pool.shutdown(cancel_futures=True)
+            with contextlib.suppress(OSError):
+                self.write(self.forget(list(self.shown)) + "\x1b[?1004l\x1b[?25h\x1b[?1049l")
+            termios.tcsetattr(0, termios.TCSADRAIN, before)
+
+    def write(self, said):
+        said = said.encode("utf-8", "replace")
+        while said:
+            said = said[os.write(1, said):]
+
+    def loop(self):
+        size, dirty = os.get_terminal_size(1), True
+        while True:
+            if dirty:
+                self.fetch()
+                self.write(self.draw())
+                dirty = False
+            self.write(self.resend())
+            wait = max(.015, min(t[0] for t in self.todo) - time.monotonic()) if self.todo else None
+            ready = select.select([0, self.wake], [], [], wait)[0]
+            if self.wake in ready:
+                with contextlib.suppress(OSError):
+                    os.read(self.wake, 4096)
+                if (new := os.get_terminal_size(1)) != size:
+                    size = new
+                    self.measure()
+                    self.fill()
+                    self.layout = None
+                self.collect()
+                dirty = True
+            if 0 in ready:
+                said = os.read(0, 4096).decode("utf-8", "replace")
+                if not said:
+                    return
+                if re.search(r"\x1b[\[O]?[0-9;]*$", said) and select.select([0], [], [], .08)[0]:
+                    said += os.read(0, 4096).decode("utf-8", "replace")     # an arrow key in two parts
+                for k in re.findall(r"\x1b[\[O][0-9;]*[A-Za-z~]|.", said, re.S):
+                    k = re.sub(r"^\x1bO", "\x1b[", k)
+                    if not self.key(KEYS.get(k, k) if self.typed is None or k == "\n" else k):
+                        return
+                dirty = True
+
+
+def leave(*_):
+    for s in signal.SIGTERM, signal.SIGHUP:             # a closed window says it twice: not while it cleans up
+        signal.signal(s, signal.SIG_IGN)
+    sys.exit(1)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="vgrid", usage=argparse.SUPPRESS, description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter, add_help=False)
+    p.add_argument("video", nargs="?")
+    p.add_argument("-r", "--rows", type=int)
+    p.add_argument("-c", "--cols", "--columns", type=int)
+    p.add_argument("-e", "--every", default="")
+    p.add_argument("-o", "--output")
+    p.add_argument("-i", "--interactive", action="store_true")
+    p.add_argument("-h", "--help", action="store_true")
+    a = p.parse_args()
+    for s in signal.SIGTERM, signal.SIGHUP:
+        signal.signal(s, leave)
+    if a.help or not a.video:
+        print(__doc__.strip())
+        return 0 if a.help else 2
+    try:
+        if any(n is not None and n < 1 for n in (a.rows, a.cols)):
+            raise Bad("rows and columns are at least 1")
+        if a.output and a.interactive:
+            raise Bad("either -o or -i")
+        every = step(a.every)
+        video = Video(a.video)
+        if a.output:
+            cols = a.cols or COLS
+            save(video, chosen(video, every, a.rows, COLS, cols), cols, a.output)
+            return 0
+        if not (sys.stdout.isatty() and (sys.stdin.isatty() or not a.interactive) and shows_pictures()):
+            raise Bad("showing it needs kitty (in tmux with allow-passthrough on); -o FILE.png saves it instead")
+        if a.interactive:
+            with tempfile.TemporaryDirectory(prefix="vgrid-") as folder:
+                Viewer(video, every, a.rows, a.cols, folder).run()
+        else:
+            show(video, every, a.rows, a.cols)
+    except Bad as e:
+        print(f"vgrid: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
