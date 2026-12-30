@@ -1343,7 +1343,7 @@ _cc_plugins() {
 # The auto-compact size saved with ctrl-t in the plugin menu applies either way.
 # Entries are "command  # description".
 cc() { # Claude code
-    local -a kilocli occli claudecli deepseek llamama locallm industry funny rows launch alias_words
+    local -a kilocli occli claudecli picli deepseek llamama locallm industry funny rows launch alias_words
     # TODO: Should definitely add installation methods for when missing
     kilocli=(
         "kilo  # Kilo Code CLI"
@@ -1371,6 +1371,12 @@ cc() { # Claude code
         "clother-ollama --yolo  # Claude Code on local Ollama models"
         "HTTPS_PROXY=http://127.0.0.1:8080 NODE_EXTRA_CA_CERTS=~/.mitmproxy/mitmproxy-ca-cert.pem clother-native --yolo  # Claude Code through mitmproxy on :8080"
     )
+    picli=(
+        "pi-basalt  # pi on PCRES08 Basalt qwen4-coding (auto-proxy :8081)"
+        "pi-basalt --thinking low  # pi on PCRES08 Basalt qwen4-coding, fast thinking"
+        "pi-basalt --continue  # pi on PCRES08 Basalt qwen4-coding, resume last session"
+        "pi  # pi coding agent (default config)"
+    )
     local l m
     while IFS= read -r l; do
         m=${l#* -hf } m=${m%% *}
@@ -1389,7 +1395,7 @@ cc() { # Claude code
         "agy --dangerously-skip-permissions  # Google Antigravity, no permission prompts"
     )
     funny=(
-        "aider  # Aider pair programming" "pi  # pi coding agent" "droid  # Factory Droid"
+        "aider  # Aider pair programming" "droid  # Factory Droid"
         "cline  # Cline CLI" "aichat  # aichat all-in-one LLM CLI"
         "deepseek-tui  # DeepSeek TUI" "kiro-cli  # Kiro CLI"
     )
@@ -1397,6 +1403,7 @@ cc() { # Claude code
     _cc_rows rows industry "$CC_SKY" "${industry[@]}"
     _cc_rows rows claude "$CC_SALMON" "${claudecli[@]}"
     _cc_rows rows opencode "$CC_TEAL" "${occli[@]}"
+    _cc_rows rows pi "$CC_ORANGE" "${picli[@]}"
     _cc_rows rows kilo "$CC_PURPLE" "${kilocli[@]}"
     _cc_rows rows deepseek "$CC_BLUE" "${deepseek[@]}"
     _cc_rows rows local "$CC_GREEN" "${locallm[@]}"
