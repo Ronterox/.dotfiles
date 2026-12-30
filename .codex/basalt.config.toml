@@ -1,0 +1,16 @@
+# Codex CLI profile for PCRES08 Basalt (qwen4-coding over :8081 Responses API).
+# Layered on top of ~/.codex/config.toml via: codex -p basalt (or codex-basalt).
+model_provider = "basalt"
+model = "qwen4-coding"
+model_reasoning_effort = "high"
+model_context_window = 262144
+model_auto_compact_token_limit = 220000
+
+[model_providers.basalt]
+name = "Basalt (PCRES08)"
+base_url = "http://127.0.0.1:8081/v1"
+wire_api = "responses"
+requires_openai_auth = false
+
+[projects."/home/rontero/Documents/Projects/PythonProjects/REIN"]
+trust_level = "trusted"

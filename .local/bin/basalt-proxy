@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# basalt-proxy - ensure PCRES08 Basalt (:8081) is reachable locally, then run CMD.
+#
+# Usage:
+#   basalt-proxy [--] CMD [ARGS...]
+#   basalt-proxy --check
+#
+# Reuses an existing :8081 tunnel (e.g. `start basalt tunnel`); otherwise opens a
+# ref-counted ControlMaster SSH tunnel via localhost:2222 (falling back to
+# -J root@server.waifus.tech) and closes it when the last managed session exits.
+set -euo pipefail
+
+port="${BASALT_PORT:-8081}"
+ssh_port="${BASALT_SSH_PORT:-2222}"
+ssh_host="${BASALT_SSH_HOST:-ricardo@localhost}"
+jump_host="${BASALT_JUMP_HOST:-root@server.waifus.tech}"
+
+if [[ ${1:-} == -- ]]; then
+    shift
+fi
+
+if [[ ${1:-} == --check ]]; then
+    curl -sf --max-time 1 "http://127.0.0.1:${port}/v1/models" >/dev/null 2>&1
+    exit $?
+fi
+
+if (( $# == 0 )); then
+    printf 'Usage: basalt-proxy [--] CMD [ARGS...]\n' >&2
+    exit 2
+fi
+
+runtime_dir="${XDG_RUNTIME_DIR:-/tmp}/basalt-proxy-${port}"
+sock="${runtime_dir}/ssh.sock"
+sessions_dir="${runtime_dir}/sessions"
+managed=0
+
+basalt_ready() {
+    curl -sf --max-time 1 "http://127.0.0.1:${port}/v1/models" >/dev/null 2>&1
+}
+
+managed_alive() {
+    [[ -S "$sock" ]] && ssh -S "$sock" -O check "$ssh_host" >/dev/null 2>&1
+}
+
+cleanup() {
+    (( managed )) || return 0
+    rm -f "${sessions_dir}/$$"
+    local f pid alive=0
+    shopt -s nullglob
+    for f in "${sessions_dir}"/*; do
+        pid=${f##*/}
+        if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+            alive=1
+        else
+            rm -f "$f"
+        fi
+    done
+    if (( alive == 0 )) && [[ -S "$sock" ]]; then
+        ssh -S "$sock" -O exit "$ssh_host" >/dev/null 2>&1 || true
+        rm -f "$sock"
+    fi
+}
+
+register_session() {
+    mkdir -p "$sessions_dir"
+    touch "${sessions_dir}/$$"
+    managed=1
+    trap cleanup EXIT
+}
+
+if managed_alive && basalt_ready; then
+    register_session
+elif ! basalt_ready; then
+    if [[ -e "$sock" ]] && ! managed_alive; then
+        rm -f "$sock"
+    fi
+
+    if (exec 3<>"/dev/tcp/127.0.0.1/${ssh_port}") 2>/dev/null; then
+        ssh_args=(-p "$ssh_port" "$ssh_host")
+        printf 'basalt-proxy: tunneling PCRES08 Basalt via localhost:%s -> 127.0.0.1:%s\n' "$ssh_port" "$port" >&2
+    else
+        ssh_args=(-J "$jump_host" -p "$ssh_port" "$ssh_host")
+        printf 'basalt-proxy: localhost:%s not open; tunneling via %s -> 127.0.0.1:%s\n' "$ssh_port" "$jump_host" "$port" >&2
+    fi
+
+    register_session
+    if ! ssh -f -N -M -S "$sock" \
+        -o ControlPersist=no \
+        -o ExitOnForwardFailure=yes \
+        -o ServerAliveInterval=30 \
+        -o ServerAliveCountMax=3 \
+        -o ConnectTimeout=8 \
+        -o BatchMode=yes \
+        -L "127.0.0.1:${port}:127.0.0.1:8081" \
+        "${ssh_args[@]}" </dev/null >/dev/null; then
+        printf 'basalt-proxy: failed to open SSH tunnel to PCRES08\n' >&2
+        exit 1
+    fi
+
+    ready=0
+    for _ in {1..25}; do
+        if basalt_ready; then
+            ready=1
+            break
+        fi
+        sleep 0.2
+    done
+    if (( ! ready )); then
+        printf 'basalt-proxy: tunnel opened, but Basalt on PCRES08 (:8081) did not respond (try: start basalt status)\n' >&2
+        exit 1
+    fi
+fi
+
+if (( managed )); then
+    set +e
+    "$@"
+    rc=$?
+    exit "$rc"
+else
+    exec "$@"
+fi

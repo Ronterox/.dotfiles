@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# codex-basalt - run OpenAI Codex CLI against PCRES08 Basalt (qwen4-coding) over basalt-proxy (:8081).
+set -euo pipefail
+
+profile="${BASALT_CODEX_PROFILE:-basalt}"
+
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help|-V|--version)
+            exec codex "$@"
+            ;;
+    esac
+done
+
+if [[ -z ${AIPLUGS_APPLIED-} ]]; then
+    default_plugs="${BASALT_AIPLUGS-vision-review}"
+    if [[ -n $default_plugs ]] && command -v aiplugs >/dev/null 2>&1; then
+        exec aiplugs -p "$default_plugs" -- "$0" "$@"
+    fi
+else
+    unset AIPLUGS_APPLIED
+fi
+
+exec basalt-proxy -- codex -p "$profile" "$@"

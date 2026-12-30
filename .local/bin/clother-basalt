@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# clother-basalt - run Claude Code (via clother) against PCRES08 Basalt (qwen4-coding) over basalt-proxy (:8081).
+set -euo pipefail
+
+clother_bin="${CLOTHER_BIN:-$HOME/.local/bin/clother}"
+
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help|-V|--version)
+            exec -a clother-basalt "$clother_bin" "$@"
+            ;;
+    esac
+done
+
+if [[ -z ${AIPLUGS_APPLIED-} ]]; then
+    default_plugs="${BASALT_AIPLUGS-vision-review}"
+    if [[ -n $default_plugs ]] && command -v aiplugs >/dev/null 2>&1; then
+        exec aiplugs -p "$default_plugs" -- "$0" "$@"
+    fi
+else
+    unset AIPLUGS_APPLIED
+fi
+
+# Prevent Claude Code's dynamic x-anthropic-billing-header from busting Basalt's KV prefix cache.
+export CLAUDE_CODE_ATTRIBUTION_HEADER="${CLAUDE_CODE_ATTRIBUTION_HEADER:-0}"
+
+exec basalt-proxy -- bash -c 'exec -a clother-basalt "$1" "${@:2}"' _ "$clother_bin" "$@"

@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# opencode-basalt - run OpenCode against PCRES08 Basalt (qwen4-coding) over basalt-proxy (:8081).
+set -euo pipefail
+
+model="${BASALT_OPENCODE_MODEL:-basalt/${BASALT_MODEL:-qwen4-coding}}"
+
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help|-v|--version)
+            exec opencode "$@"
+            ;;
+    esac
+done
+
+if [[ -z ${AIPLUGS_APPLIED-} ]]; then
+    default_plugs="${BASALT_AIPLUGS-vision-review}"
+    if [[ -n $default_plugs ]] && command -v aiplugs >/dev/null 2>&1; then
+        exec aiplugs -p "$default_plugs" -- "$0" "$@"
+    fi
+else
+    unset AIPLUGS_APPLIED
+fi
+
+cfg=$(jq -cn --arg m "$model" '{model: $m}')
+if [[ -n ${OPENCODE_CONFIG_CONTENT-} ]]; then
+    cfg=$(jq -cn --argjson a "$OPENCODE_CONFIG_CONTENT" --argjson b "$cfg" '$a * $b')
+fi
+export OPENCODE_CONFIG_CONTENT="$cfg"
+
+has_standalone=0
+for arg in "$@"; do
+    [[ $arg == --standalone ]] && { has_standalone=1; break; }
+done
+
+args=("$@")
+(( has_standalone )) || args=(--standalone "${args[@]}")
+
+exec basalt-proxy -- opencode "${args[@]}"

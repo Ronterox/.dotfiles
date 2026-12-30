@@ -2,7 +2,7 @@
 # aiplugs - switch MCP servers on, or set the auto-compact size, for one AI CLI session, without touching config files.
 #
 #   aiplugs list                                   show the plugins defined below
-#   aiplugs flavor CMD [ARGS...]                   print claude|codex|opencode|agy, or fail if unsupported
+#   aiplugs flavor CMD [ARGS...]                   print claude|codex|opencode|agy|pi, or fail if unsupported
 #   aiplugs [-p NAME[,NAME...]]... [-k N] [-n] [--] CMD [ARGS...]
 #   AIPLUGS=playwright aiplugs CMD [ARGS...]       same, plugins from the environment
 #
@@ -16,7 +16,8 @@
 #   opencode*, ocm      OPENCODE_CONFIG_CONTENT=<json> + --standalone
 #                       (the shared background service ignores a client's env)
 #   agy*                --add-dir <cache-dir> (each with .agents/mcp_config.json)
-# ... and how the auto-compact size is (opencode has no -k support):
+#   pi*                 -e <cache-file>.mjs (registers the MCP server via pi.registerMcpServer)
+# ... and how the auto-compact size is (opencode and pi have no -k support):
 #   claude*, clother*   --settings=<json> with CLAUDE_CODE_AUTO_COMPACT_WINDOW; clother overwrites or drops the
 #                       plain variable. Claude Code compacts about 33k before this size. Minimum 100.
 #   codex*              -c model_auto_compact_token_limit, plus -c model_context_window when needed
@@ -39,6 +40,8 @@ declare -A PLUGINS=(
     [playwright-headless]="bunx --bun @playwright/mcp@latest --browser chrome --headless --idle-timeout 360000 --bind"
     # Desktop control (HarnessTools/deskpilot).
     [deskpilot]="~/Documents/Projects/AIProjects/HarnessTools/deskpilot/.venv/bin/deskpilot"
+    # Stateless dense 31B VLM visual QA reviewer (Gemma-4-31B on PCRES08 Basalt via basalt-proxy).
+    [vision-review]="~/.local/bin/vision-review-mcp"
 )
 
 die() { printf 'aiplugs: %s\n' "$*" >&2; exit 1; }
@@ -68,6 +71,7 @@ flavor_of() {
         codex*) echo codex ;;
         opencode*|ocm) echo opencode ;;
         agy*) echo agy ;;
+        pi*) echo pi ;;
         *) return 1 ;;
     esac
 }
@@ -157,7 +161,7 @@ main() {
 
     if ((${#plugs[@]})); then
         local flavor specs=() mcp=()
-        flavor=$(flavor_of "${cmd[0]}") || die "don't know how to add MCP servers to '${cmd[0]}' (supported: claude*, clother*, codex*, opencode*, ocm, agy*)"
+        flavor=$(flavor_of "${cmd[0]}") || die "don't know how to add MCP servers to '${cmd[0]}' (supported: claude*, clother*, codex*, opencode*, ocm, agy*, pi*)"
         for n in "${plugs[@]}"; do
             specs+=("$(jq -n --arg n "$n" --argjson s "$(plugin_spec "$n")" '{($n): $s}')")
         done
@@ -206,6 +210,22 @@ main() {
                     inject+=(--add-dir "$dir")
                 done
                 ;;
+            pi)
+                local cache=${XDG_CACHE_HOME:-$HOME/.cache}/aiplugs/pi ext cfg
+                for n in "${plugs[@]}"; do
+                    ext=$cache/$n.mjs
+                    if ! $dry; then
+                        mkdir -p "$cache"
+                        cfg=$(jq -c --arg n "$n" '.[$n] |
+                            (if .url then {url}
+                             else {command, args} + (if .env == {} then {} else {env} end) end)
+                            + {exposure: "direct", timeout: 300}' <<< "$all")
+                        printf 'export default function (pi) {\n  pi.registerMcpServer(%s, %s);\n}\n' \
+                            "$(jq -Rn --arg n "$n" '$n')" "$cfg" > "$ext.tmp.$$" && mv "$ext.tmp.$$" "$ext"
+                    fi
+                    inject+=(-e "$ext")
+                done
+                ;;
         esac
     fi
     # Flags go right after the program so they bind to it, not to a prompt or subcommand.
@@ -216,6 +236,7 @@ main() {
         printf '%s\n' "${out[*]@Q}"
         return
     fi
+    export AIPLUGS_APPLIED=1
     exec "${cmd[@]}"
 }
 

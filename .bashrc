@@ -1170,6 +1170,8 @@ alias javainstall='apti openjdk-*'
 
 # ------------------- Agent CLI  -------------------
 
+gemini() { GEMINI_TOKEN_TTL_MIN=1440 command gemini "$@"; }
+
 lcli() {
     local url ctx
     url="$1"
@@ -1298,17 +1300,48 @@ _cc_plugins_key() {
     esac
 }
 
+# _cc_is_basalt COMMAND - succeeds if COMMAND runs one of the *-basalt wrappers.
+_cc_is_basalt() {
+    local -a w
+    local i=0
+    read -r -a w <<< "${1-}"
+    while [[ ${w[i]-} =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do ((++i)); done
+    [[ -n ${w[i]-} && ${w[i]##*/} == *-basalt ]]
+}
+
+# _cc_plug_state COMMAND - separate last-plugin history for *-basalt vs frontier CLIs.
+_cc_plug_state() {
+    local dir=${XDG_STATE_HOME:-$HOME/.local/state}/aiplugs
+    if _cc_is_basalt "${1-}"; then printf '%s\n' "$dir/cc-last-basalt"
+    else printf '%s\n' "$dir/cc-last"; fi
+}
+
+# _cc_plug_last COMMAND - last plugins picked for COMMAND in $PWD (or basalt's default if never set here).
+_cc_plug_last() {
+    local state
+    state=$(_cc_plug_state "${1-}")
+    if _cc_is_basalt "${1-}"; then
+        if awk -F'\t' -v d="$PWD" '$1 == d { hit = 1 } END { exit !hit }' "$state" 2>/dev/null; then
+            _cc_recall "$state"
+        else
+            printf '%s\n' "${BASALT_AIPLUGS-vision-review}"
+        fi
+    else
+        _cc_recall "$state"
+    fi
+}
+
 # _cc_plugins COMMAND - menu of aiplugs plugins for COMMAND; prints the picks comma-separated.
-# Starts on the plugin last picked in this directory (like cc's agent menu); nothing is pre-checked.
+# Starts on the plugin last picked in this directory (or vision-review for *-basalt); nothing is pre-checked.
 # Enter launches the checked rows, or the row under the cursor if none are; on "none" it launches none.
 # ctrl-t sets the auto-compact size for COMMAND, kept for its next launches. Fails on esc.
 _cc_plugins() {
-    local state=${XDG_STATE_HOME:-$HOME/.local/state}/aiplugs/cc-last
-    local last name def out jump="" i=1
+    local state last name def out jump="" i=1
     local -a rows=()
+    state=$(_cc_plug_state "$1")
     printf -v out '%s%-22s%s %s%s%s' "$CC_DARKGRAY" none "$CC_RESET" "$CC_GRAY" 'launch without MCP servers' "$CC_RESET"
     rows+=("$out"$'\t\t''launch without MCP servers')
-    last=$(_cc_recall "$state")
+    last=$(_cc_plug_last "$1")
     while IFS=$'\t' read -r name def; do
         ((++i))
         printf -v out '%s%-22s%s %s%s%s' "$CC_GREEN" "$name" "$CC_RESET" "$CC_GRAY" "$def" "$CC_RESET"
@@ -1363,8 +1396,11 @@ cc() { # Claude code
         "opencode-mini-interceptor --continue  # same, resume the last session"
         "ocm -u  # OpenCode mini, reopens in the full TUI on exit"
         "ocm -u --continue  # same, resume the last session"
+        "opencode-basalt  # OpenCode on PCRES08 Basalt qwen4-coding (auto-proxy :8081)"
+        "opencode-basalt mini  # OpenCode mini on PCRES08 Basalt qwen4-coding"
     )
     claudecli=(
+        "clother-basalt --yolo  # Claude Code on PCRES08 Basalt qwen4-coding (auto-proxy :8081)"
         "clother-minimax --yolo --model MiniMax-3.0  # Claude Code on MiniMax 3.0"
         "clother-zai --yolo  # Claude Code on Z.ai GLM"
         "clother-native --yolo  # Claude Code, Anthropic account"
@@ -1389,8 +1425,9 @@ cc() { # Claude code
     locallm=("ollama  # Ollama" "lms  # LM Studio CLI" "lm-studio  # LM Studio app" "${llamama[@]}")
     industry=(
         "kimi  # Moonshot Kimi CLI"
-        "gemini  # Gemini CLI wrapper"
+        "GEMINI_TOKEN_TTL_MIN=1440 gemini  # Gemini CLI wrapper"
         "codex --yolo  # OpenAI Codex, no approval prompts"
+        "codex-basalt --yolo --enable code_mode --enable code_mode_only  # OpenAI Codex on PCRES08 Basalt qwen4-coding (auto-proxy :8081)"
         "copilot  # GitHub Copilot CLI"
         "agy --dangerously-skip-permissions  # Google Antigravity, no permission prompts"
     )
@@ -1417,7 +1454,7 @@ cc() { # Claude code
         else printf "$label%s\n" binary {5}; fi
         if f=$(aiplugs flavor {2}); then
             printf "$label${CC_GREEN}◆ yes, via aiplugs (%s)${CC_RESET}\n" plugins "$f"
-            last=$(awk -F"\t" -v d="$PWD" "\$1 == d {v = \$2} END {print v}" "${XDG_STATE_HOME:-$HOME/.local/state}/aiplugs/cc-last" 2>/dev/null)
+            last=$(_cc_plug_last {2})
             printf "$label%s\n" "last here" "${last:-none}"
             printf "\n${CC_GRAY}available${CC_RESET}\n"; aiplugs list | cut -f1 | sed "s/^/  ${CC_GREEN}◆${CC_RESET} /"
         else printf "$label${CC_DARKGRAY}no MCP plugin support${CC_RESET}\n" plugins; fi'
@@ -1432,7 +1469,8 @@ cc() { # Claude code
 
     local row cmd desc group where plugs="" notice="" compact
     while :; do
-        row=$(printf '%s\n' "${rows[@]}" | _cc_fzf "${jump[@]}" \
+        row=$(export -f _cc_is_basalt _cc_plug_state _cc_plug_last _cc_recall
+            printf '%s\n' "${rows[@]}" | _cc_fzf "${jump[@]}" \
             --list-label=' agents ' --input-label=' cc ' --preview-label=' details ' \
             ${notice:+--header "$notice"} \
             --footer='enter launch · esc quit    ● installed  ○ missing' \
@@ -1481,7 +1519,9 @@ ccr() (
 		}'
 	}
 
-	AIPLUGS=$(_cc_recall "${XDG_STATE_HOME:-$HOME/.local/state}/aiplugs/cc-last") cc "$@"
+	local last_cmd
+	last_cmd=$(_cc_recall "${XDG_STATE_HOME:-$HOME/.local/state}/aiplugs/cc-agent" any)
+	AIPLUGS=$(_cc_plug_last "$last_cmd") cc "$@"
 )
 
 # opencode() {
