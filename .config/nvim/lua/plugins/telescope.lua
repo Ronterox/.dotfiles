@@ -38,18 +38,6 @@ return {
 			mode = { 'n' },
 			desc = "Find Help"
 		},
-		{
-			'<leader>fp',
-			':Telescope file_browser depth=2 path=~/Documents/Projects<CR>',
-			mode = { 'n' },
-			desc = "Find Project"
-		},
-		{
-			'<leader>fb',
-			'<Cmd>Telescope buffers<CR>',
-			mode = { 'n' },
-			desc = "Find Buffers"
-		},
 	},
 	cmd = { 'Telescope' },
 	opts = {

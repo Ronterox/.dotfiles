@@ -29,17 +29,6 @@ vim.keymap.set('n', '<C-q>', ':e#<CR>')
 
 vim.keymap.set('t', '<Esc>', '<C-\\><C-n>')
 
-local function search_selection(register, motion)
-	return function()
-		vim.cmd('normal! ' .. motion)
-		local selection = string.gsub(vim.fn.getreg(register), "^%s*(.-)%s*$", "%1")
-		require("harpoon.term").sendCommand(1, "? '" .. selection .. "'\n")
-	end
-end
-
-vim.keymap.set('n', '<leader>s', search_selection("0", "yiw"), { desc = "Search selection" })
-vim.keymap.set('v', '<leader>s', search_selection("0", "y"), { desc = "Search selection" })
-
 local function run_last_command()
 	local term = require("harpoon.term")
 	vim.cmd("wa")
@@ -126,7 +115,6 @@ end
 
 -- vim.keymap.set('n', '<leader>td', ':vimgrep /TODO/j **/*<CR>:cw<CR>')
 vim.keymap.set('n', '<leader>fc', searchCode, { desc = "Search code on computer" })
-vim.keymap.set('v', '<leader>sh', 'y:!<C-r>"<CR>', { desc = "Run selection as shell command" })
 
 vim.keymap.set('n', '<leader>pp', function()
 	local buffer_content = vim.api.nvim_buf_get_lines(0, 0, -1, false)
